@@ -30,6 +30,16 @@ pub struct Faults {
     pub drop_after: Option<u64>,
     /// Apply `drop_after` only to every Nth request (default: every request).
     pub drop_every: Option<u64>,
+    /// A whole file's answer (200) without its length (#2222): `chunked` (HTTP/1.1 chunks, the
+    /// last one says the end) or `close` (an HTTP/1.0 answer: no length, no chunks, its end is
+    /// the connection's close). Range answers (206) keep theirs.
+    pub no_length: Option<String>,
+    /// A whole file's answer (200) ends after this many body bytes as if the file ended there,
+    /// without an error (#2222): a server whose generator stopped, a proxy that ended it. Chunked,
+    /// its last chunk is sent; close-delimited, the connection closes cleanly; with a length, the
+    /// connection closes short of it.
+    #[serde(deserialize_with = "size_opt")]
+    pub end_after: Option<u64>,
     /// Every Nth request fails with 503.
     pub fail_every: Option<u64>,
     /// The first N requests fail with 503 (a server busy when the download starts).
@@ -79,6 +89,14 @@ pub struct Faults {
     /// stores and their CDNs send it with any range (#1577).
     #[serde(deserialize_with = "flag_opt")]
     pub digest: Option<bool>,
+    /// A whole file's answer (200) carries this `Content-MD5`: `wrong` (an MD5 of other bytes),
+    /// else the base64 value as given (#2064: a server announcing the hash of the object as it
+    /// stores it, not of what it sends).
+    pub content_md5: Option<String>,
+    /// Every answer carries Alibaba Cloud OSS's `x-oss-meta-encode: 1`: the object is stored
+    /// encoded and decoded as it is served (PikPak's, #2064).
+    #[serde(deserialize_with = "flag_opt")]
+    pub oss_encode: Option<bool>,
     /// Delay before sending response headers, ms.
     pub latency_ms: Option<u64>,
     /// Delay before answering a request that asks for a range, ms (on top of `latency_ms`): the
@@ -90,7 +108,8 @@ pub struct Faults {
     #[serde(deserialize_with = "size_opt")]
     pub range_rate: Option<u64>,
     /// 403 unless the request's `Cookie` holds this pair (`sid=1`), or a cookie of this name
-    /// (`sid`): a file behind a session.
+    /// (`sid`): a file behind a session. Several, comma-separated (`gate=1,tok=2`): each of them
+    /// (#1540: a CDN that wants its own cookie and the one its sign-in step set).
     pub require_cookie: Option<String>,
     /// 403 unless the request's `Referer` starts with this (hotlink protection).
     pub require_referer: Option<String>,
@@ -101,6 +120,9 @@ pub struct Faults {
     /// that loaded its page, asked from the computer's address of the other family (#1660).
     /// `Config::both_families` makes the server listen on both.
     pub refuse_family: Option<u8>,
+    /// The status `refuse_family` answers with: 403 when not given; 401 for a share link whose
+    /// token is bound to the address that asked for it (an iCloud share's, #2591).
+    pub refuse_family_status: Option<u16>,
     /// Every file request answered with this status (4xx or 5xx) before any byte: a site that
     /// turns away whatever isn't a browser (FileHippo's 412, #630), or a link the browser
     /// already spent.
@@ -144,6 +166,13 @@ pub struct Faults {
     /// and its damaged part downloaded again comes whole.
     #[serde(deserialize_with = "size_opt")]
     pub garble: Option<u64>,
+    /// Every Nth request goes silent for `hang_ms` once it has sent `hang_after` body bytes
+    /// (default 0: before its first byte), then goes on: a path that stalls for a while (Wi-Fi,
+    /// a congested route, a CDN waiting on its origin), not a dead one.
+    pub hang_every: Option<u64>,
+    #[serde(deserialize_with = "size_opt")]
+    pub hang_after: Option<u64>,
+    pub hang_ms: Option<u64>,
 }
 
 /// How many bytes `garble` inverts.
@@ -165,6 +194,8 @@ impl Faults {
             max_conns: over.max_conns.or(self.max_conns),
             drop_after: over.drop_after.or(self.drop_after),
             drop_every: over.drop_every.or(self.drop_every),
+            no_length: over.no_length.clone().or(self.no_length.clone()),
+            end_after: over.end_after.or(self.end_after),
             fail_every: over.fail_every.or(self.fail_every),
             fail_first: over.fail_first.or(self.fail_first),
             no_range: over.no_range.or(self.no_range),
@@ -180,12 +211,15 @@ impl Faults {
             node: over.node.or(self.node),
             nodes: over.nodes.or(self.nodes),
             digest: over.digest.or(self.digest),
+            content_md5: over.content_md5.clone().or(self.content_md5.clone()),
+            oss_encode: over.oss_encode.or(self.oss_encode),
             latency_ms: over.latency_ms.or(self.latency_ms),
             range_latency_ms: over.range_latency_ms.or(self.range_latency_ms),
             range_rate: over.range_rate.or(self.range_rate),
             require_cookie: over.require_cookie.clone().or(self.require_cookie.clone()),
             refuse_agent: over.refuse_agent.clone().or(self.refuse_agent.clone()),
             refuse_family: over.refuse_family.or(self.refuse_family),
+            refuse_family_status: over.refuse_family_status.or(self.refuse_family_status),
             refuse: over.refuse.or(self.refuse),
             browser_only: over.browser_only.or(self.browser_only),
             refuse_browsers: over.refuse_browsers.or(self.refuse_browsers),
@@ -199,6 +233,9 @@ impl Faults {
             once: over.once.or(self.once),
             stall_at: over.stall_at.or(self.stall_at),
             garble: over.garble.or(self.garble),
+            hang_every: over.hang_every.or(self.hang_every),
+            hang_after: over.hang_after.or(self.hang_after),
+            hang_ms: over.hang_ms.or(self.hang_ms),
         }
     }
 }
@@ -245,8 +282,13 @@ pub fn challenge_page(wait_ms: u64) -> String {
     )
 }
 
-/// True when the `Cookie` header `cookie` satisfies `require_cookie` (`name=value` or `name`).
+/// True when the `Cookie` header `cookie` satisfies `require_cookie` (`name=value` or `name`,
+/// several comma-separated: each of them).
 pub fn has_cookie(cookie: Option<&str>, want: &str) -> bool {
+    want.split(',').all(|one| has_one_cookie(cookie, one))
+}
+
+fn has_one_cookie(cookie: Option<&str>, want: &str) -> bool {
     let (name, value) = match want.split_once('=') {
         Some((n, v)) => (n.trim(), Some(v.trim())),
         None => (want.trim(), None),
@@ -304,6 +346,21 @@ mod tests {
         assert!(!has_cookie(Some("sid=11"), "sid=1"));
         assert!(!has_cookie(Some("xsid=1"), "sid=1"));
         assert!(!has_cookie(None, "sid"));
+        // Several: each of them.
+        assert!(has_cookie(Some("gate=1; tok=2"), "gate=1,tok=2"));
+        assert!(!has_cookie(Some("gate=1"), "gate=1,tok=2"));
+        let md5 = Faults::parse("content_md5=wrong&oss_encode=1").unwrap();
+        assert_eq!(md5.content_md5.as_deref(), Some("wrong"));
+        assert_eq!(md5.oss_encode, Some(true));
+        let given = Faults::parse("content_md5=nhB9nTcrtoJr2B01QqQZ1g%3D%3D").unwrap();
+        assert_eq!(
+            given.content_md5.as_deref(),
+            Some("nhB9nTcrtoJr2B01QqQZ1g==")
+        );
+        // #2222: an answer without its length, and one that ends early without an error.
+        let short = Faults::parse("no_length=close&end_after=1M").unwrap();
+        assert_eq!(short.no_length.as_deref(), Some("close"));
+        assert_eq!(short.end_after, Some(1 << 20));
         let js = Faults::parse("js_challenge=2500").unwrap();
         assert_eq!(js.js_challenge, Some(2500));
         assert!(challenge_page(2500).contains("2500"));

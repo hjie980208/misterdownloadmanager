@@ -15,7 +15,8 @@
 //! (#1772) are listed through their sites' APIs: one package, its folder the address's path
 //! under the download folder (a site's subfolders kept from its root), each file in its own
 //! folders inside it, unticked (ticked only as wanted), with the size and the digest the site
-//! gives.
+//! gives. A shared Google Drive folder (#2032) is one package too, its files and subfolders'
+//! ticked, in the folder's name under the download folder.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -23,7 +24,8 @@ use std::sync::{Arc, Mutex};
 use egui::{Pos2, Rect, Ui, pos2, vec2};
 use url::Url;
 
-use crate::dialogs::{Outcome, window};
+use crate::chrome::{MenuEntry, MenuKind, PopupResult};
+use crate::dialogs::Outcome;
 use crate::model::Category;
 use crate::transfer::Imported;
 use crate::winui::{self, ButtonKind, LIGHT_BG, LIGHT_TEXT, fill_l as fill, r, text};
@@ -31,6 +33,27 @@ use crate::winui::{self, ButtonKind, LIGHT_BG, LIGHT_TEXT, fill_l as fill, r, te
 const ROW: f32 = 18.0;
 /// The top of the window's last row of buttons (Add to queue, Start, Cancel).
 const BUTTONS_Y: f32 = 446.0;
+
+/// The window's width: the desktop's, or on a phone (phone.rs) the page's (the list and the
+/// fields take what it leaves).
+fn width(ctx: &egui::Context) -> f32 {
+    crate::app::phone::layout_width(ctx, 640.0)
+}
+
+/// On a phone (phone.rs): the package's rows one under another (its password and "Delete
+/// archives" each get a row of their own), this much lower than the desktop's.
+const PHONE_PASSWORD_ROW: f32 = 31.0;
+const PHONE_DELETE_ROW: f32 = 22.0;
+
+/// How much taller the package's box is on a phone, and so how much lower the buttons are.
+fn phone_extra(ctx: &egui::Context) -> f32 {
+    if crate::app::phone::active(ctx) {
+        PHONE_PASSWORD_ROW + PHONE_DELETE_ROW
+    } else {
+        0.0
+    }
+}
+
 /// Links looked up at once, and at once from one host.
 const CHECKS: usize = 8;
 const CHECKS_PER_HOST: usize = 4;
@@ -217,12 +240,14 @@ impl Link {
     }
 }
 
-/// A link's category: a torrent's is Torrents, whatever its name says.
-fn category_of(magnet: bool, name: &str) -> Category {
+/// A link's category: a torrent's is Torrents, whatever its name says; another's by its name and
+/// its site (#385: the page it was found on, else its own address's host).
+fn category_of(magnet: bool, name: &str, url: &Url, referer: Option<&str>) -> Category {
     if magnet {
         Category::Torrents
     } else {
-        Category::of(name)
+        let host = crate::model::site_host(None, referer, url.as_str());
+        Category::of_site(name, host.as_deref())
     }
 }
 
@@ -254,7 +279,7 @@ pub struct Listed {
 pub type Read = Arc<Mutex<Option<Listed>>>;
 
 /// An address Link grabber reads for its files rather than downloads: an FTP folder (#1774), a
-/// Hugging Face repository or a GitHub release (#1772).
+/// Hugging Face repository or a GitHub release (#1772), a Google Drive folder (#2032).
 pub fn is_listing(url: &Url) -> bool {
     mdm_engine::folder::is_ftp_folder(url) || mdm_engine::hub::Source::of(url).is_some()
 }
@@ -271,7 +296,7 @@ pub struct Picked {
 }
 
 /// What a row of the list is.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Row {
     Pkg(usize),
     Link(usize),
@@ -318,16 +343,39 @@ pub struct Grabber {
     origins: std::collections::HashMap<Origin, usize>,
     /// `model::categories_changed` when the links' categories were worked out.
     categories: u64,
+    /// The rows picked with Ctrl / Shift (#715), and the row a Shift-click counts from; the
+    /// focused row alone when none is.
+    marked: std::collections::HashSet<Row>,
+    anchor: Option<Row>,
+    /// The picked rows' right-click menu (Check, Uncheck), open at this point.
+    menu: Option<Pos2>,
+    /// The window's client as the user sized it (#714): what it opens with next time.
+    pub size: [f32; 2],
+    /// On a phone (grabberphone.rs): the package sheet open, the links drawn.
+    phone: phonepage::PhoneUi,
 }
 
+// The phone's Link grabber page, built from phonekit's parts.
+#[path = "grabberphone.rs"]
+mod phonepage;
+
+/// The window's least client on a desktop: the size it was laid out for (#714 lets it grow).
+pub const LEAST: [f32; 2] = [640.0, BUTTONS_Y + 30.0];
+
 impl Grabber {
+    /// `size`: the window's client as last left (`None`: its least, [`LEAST`]).
     pub fn new(
         downloads: PathBuf,
         dirs: Vec<(String, String)>,
         hide_pages: bool,
         delete_default: bool,
+        size: Option<[f32; 2]>,
     ) -> Self {
         Grabber {
+            marked: Default::default(),
+            anchor: None,
+            menu: None,
+            size: size.unwrap_or(LEAST),
             packages: Vec::new(),
             links: Vec::new(),
             source: String::new(),
@@ -342,6 +390,7 @@ impl Grabber {
             editing: false,
             origins: Default::default(),
             categories: crate::model::categories_changed(),
+            phone: Default::default(),
         }
     }
 
@@ -408,21 +457,28 @@ impl Grabber {
             let known = known(&url);
             let origin = if known {
                 Origin::Known
-            } else if let Some(site) = d.package.as_deref().filter(|p| !p.trim().is_empty()) {
-                Origin::Site(site.trim().to_owned())
             } else if !d.folder.is_empty() {
                 // Its folder's page, named as a page's package is, its folders' names as
-                // they read (`my files`, not `my%20files`).
-                let page = match Origin::of(&url, "", d.referer.as_deref()) {
-                    Origin::Page(page) => percent_encoding::percent_decode_str(&page)
+                // they read (`my files`, not `my%20files`); a site's own name for it when it
+                // gave one (#2032: a Google Drive folder's, whose page is an ID).
+                let given = d
+                    .package
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty());
+                let page = match (given, Origin::of(&url, "", d.referer.as_deref())) {
+                    (Some(name), _) => name.to_owned(),
+                    (None, Origin::Page(page)) => percent_encoding::percent_decode_str(&page)
                         .decode_utf8_lossy()
                         .into_owned(),
-                    _ => url.host_str().unwrap_or_default().to_owned(),
+                    (None, _) => url.host_str().unwrap_or_default().to_owned(),
                 };
                 Origin::Folder {
                     page,
                     folder: d.folder.clone(),
                 }
+            } else if let Some(site) = d.package.as_deref().filter(|p| !p.trim().is_empty()) {
+                Origin::Site(site.trim().to_owned())
             } else {
                 Origin::of(&url, &name, d.referer.as_deref())
             };
@@ -439,12 +495,13 @@ impl Grabber {
             let folder = is_listing(&url);
             let listed = d.size.is_some() || folder;
             let unticked = d.unticked;
+            let category = category_of(magnet, &name, &url, d.referer.as_deref());
             self.links.push(Link {
                 size: d.size,
                 found: d,
                 url,
                 pkg,
-                category: category_of(magnet, &name),
+                category,
                 name,
                 state: if listed {
                     LinkState::Online
@@ -607,7 +664,7 @@ impl Grabber {
         }
         self.categories = now;
         for l in &mut self.links {
-            l.category = category_of(l.magnet, &l.name);
+            l.category = category_of(l.magnet, &l.name, &l.url, l.found.referer.as_deref());
         }
         let all: Vec<usize> = (0..self.packages.len()).collect();
         self.settle(&all);
@@ -781,7 +838,8 @@ impl Grabber {
                     l.size = info.size;
                     let named = mdm_engine::naming::sanitize(&info.file_name);
                     if l.found.name.is_none() && !named.is_empty() && named != l.name {
-                        l.category = category_of(l.magnet, &named);
+                        l.category =
+                            category_of(l.magnet, &named, &l.url, l.found.referer.as_deref());
                         l.name = named;
                         moved.push(l.pkg);
                     }
@@ -852,15 +910,29 @@ impl Grabber {
         if self.links.iter().any(|l| l.state == LinkState::Checking) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
-        let out = window(
-            ctx,
-            "grabber",
-            "Link grabber",
-            [640.0, BUTTONS_Y + 30.0],
-            true,
-            LIGHT_BG(),
-            |ui, o| self.body(ui, o),
-        );
+        let out = if crate::app::phone::active(ctx) {
+            self.phone_page(ctx)
+        } else {
+            // Sized by the user (#714): the list takes what the window gains.
+            let start = self.size;
+            crate::dialogs::sizable_window(
+                ctx,
+                "grabber",
+                "Link grabber",
+                LEAST,
+                start,
+                true,
+                LIGHT_BG(),
+                |ui, o, size| {
+                    // Maximized, it is still left at the size it was given (as Windows restores
+                    // it).
+                    if ui.ctx().input(|i| i.viewport().maximized) != Some(true) {
+                        self.size = size;
+                    }
+                    self.body(ui, o, size[0], (size[1] - LEAST[1]).max(0.0))
+                },
+            )
+        };
         match out {
             Outcome::Open => Outcome::Open,
             Outcome::Closed => Outcome::Closed,
@@ -868,7 +940,11 @@ impl Grabber {
         }
     }
 
-    fn body(&mut self, ui: &mut Ui, o: Pos2) -> Outcome<bool> {
+    /// The window's layout, `w` points wide (as the user sized it, #714)
+    /// and `dh` taller than its least: the list takes what it gains; the rows under it move down
+    /// with the window's bottom, and their right ends with its right edge.
+    fn body(&mut self, ui: &mut Ui, o: Pos2, w: f32, dh: f32) -> Outcome<bool> {
+        let w = w.max(width(ui.ctx()));
         let p = ui.painter().clone();
         // Ctrl+V: the addresses in the pasted text, as Import finds them in a file.
         let pasted: Option<String> = ui.input(|i| {
@@ -896,14 +972,16 @@ impl Grabber {
             o.y + 20.0,
             &line,
             LIGHT_TEXT(),
-            o.x + 629.0,
+            o.x + w - 11.0,
             "grabber-source",
         );
         self.list(
             ui,
-            Rect::from_min_size(o + vec2(11.0, 30.0), vec2(618.0, 236.0)),
+            Rect::from_min_size(o + vec2(11.0, 30.0), vec2(w - 22.0, 236.0 + dh)),
         );
 
+        // Everything under the list, as far down as the list grew.
+        let o = o + vec2(0.0, dh);
         // Under the list: Hide web pages and, under it, Hide images located on this web page;
         // the count; Check all / Uncheck all.
         let mut hide = self.hide_pages;
@@ -934,11 +1012,24 @@ impl Grabber {
         );
         // After the first check box's caption, however long it is in this language.
         let after = 11.0 + 18.0 + winui::text_width(&p, crate::i18n::t("Hide web pages")) + 24.0;
-        text(&p, o.x + after, o.y + 288.0, &count, LIGHT_TEXT());
+        // Up to the buttons after it (a phone's page is narrow), whole on hover when cut.
+        let buttons_w = winui::button_width(&p, "Check all", 73.0)
+            + winui::button_width(&p, "Uncheck all", 73.0)
+            + 8.0;
+        winui::fit(
+            ui,
+            &p,
+            o.x + after,
+            o.y + 288.0,
+            &count,
+            LIGHT_TEXT(),
+            o.x + w - 11.0 - buttons_w - 8.0,
+            "grabber-count",
+        );
         let picks = winui::buttons_light_right(
             ui,
             o,
-            629.0,
+            w - 11.0,
             296.0,
             &[
                 // i18n: Link grabber button (IDM's): tick every link
@@ -957,7 +1048,7 @@ impl Grabber {
             self.links.iter_mut().for_each(|l| l.on = false);
         }
 
-        self.package_box(ui, o);
+        self.package_box(ui, o, w);
 
         let any = ticked > 0;
         let kind = |default: bool| match (any, default) {
@@ -965,19 +1056,27 @@ impl Grabber {
             (true, true) => ButtonKind::Default,
             (true, false) => ButtonKind::Normal,
         };
-        let row = winui::buttons_light_right(
-            ui,
-            o,
-            629.0,
-            BUTTONS_Y,
-            &[
-                // i18n: Link grabber button: add the ticked links to the download queue without starting them (IDM's OK)
-                (crate::i18n::mark("Add to queue"), kind(false)),
-                // i18n: Link grabber button: download the ticked links now
-                (crate::i18n::mark("Start"), kind(true)),
-                (crate::i18n::mark("Cancel"), ButtonKind::Normal),
-            ],
-        );
+        let buttons = [
+            // i18n: Link grabber button: add the ticked links to the download queue without starting them (IDM's OK)
+            (crate::i18n::mark("Add to queue"), kind(false)),
+            // i18n: Link grabber button: download the ticked links now
+            (crate::i18n::mark("Start"), kind(true)),
+            (crate::i18n::mark("Cancel"), ButtonKind::Normal),
+        ];
+        let buttons_y = BUTTONS_Y + phone_extra(ui.ctx());
+        let row = if crate::app::phone::active(ui.ctx()) {
+            // A phone: big buttons across the page, Start first.
+            let (at, _) = crate::app::phone::button_rects(o, buttons_y, w, 3, true);
+            let order = [1, 0, 2];
+            let mut row: Vec<Option<egui::Response>> = vec![None, None, None];
+            for (k, b) in order.into_iter().enumerate() {
+                let (label, kind) = buttons[b];
+                row[b] = Some(winui::button_light(ui, at[k], label, kind, false));
+            }
+            row.into_iter().flatten().collect()
+        } else {
+            winui::buttons_light_right(ui, o, w - 11.0, buttons_y, &buttons)
+        };
         let (later, start, cancel) = (row[0].clicked(), row[1].clicked(), row[2].clicked());
         if cancel || winui::escape_pressed(ui) {
             Outcome::Closed
@@ -1065,6 +1164,17 @@ impl Grabber {
         }
         let view = self.view();
         let rows = &view.rows;
+        // The picked rows (#715) that still show (a package closed, web pages hidden: theirs
+        // go); none, the focused row.
+        if !self.marked.is_empty() {
+            let here: std::collections::HashSet<Row> = rows.iter().copied().collect();
+            self.marked.retain(|r| here.contains(r));
+        }
+        if self.marked.is_empty()
+            && let Some(s) = self.rows.selected.filter(|s| *s < rows.len())
+        {
+            self.marked.insert(rows[s]);
+        }
         // i18n: what a screen reader calls Link grabber's list
         self.rows.name = crate::i18n::t("Links");
         let mut toggle_link = None;
@@ -1083,6 +1193,18 @@ impl Grabber {
                 &mut st,
                 |ui, clip, k, row, look| {
                     let top = row.top();
+                    // Painted as selected exactly when picked: Ctrl / Shift picks too, and not
+                    // the focused row a Ctrl-click dropped.
+                    let picked = this.marked.contains(&rows[k]);
+                    if picked && !look.selected {
+                        clip.rect_filled(winui::rect(row), 0.0, winui::ROW_SELECTED());
+                        look.ink = winui::SELECTION_TEXT();
+                        look.selected = true;
+                    } else if look.selected && !picked {
+                        clip.rect_filled(winui::rect(row), 0.0, winui::FIELD());
+                        look.ink = winui::TEXT();
+                        look.selected = false;
+                    }
                     match rows[k] {
                         Row::Pkg(n) => {
                             let pk = &packages[n];
@@ -1246,7 +1368,98 @@ impl Grabber {
         };
         let (ev, st) = ev;
         self.rows = st;
-        if let Some(k) = ev.space.or(ev.double_clicked) {
+        // Ctrl-click adds or drops a row, Shift-click (and Shift with the arrows) picks a run,
+        // Ctrl+A picks them all (#715), as in the download list.
+        // As the click had them, even in a slow frame (#1734).
+        let mods = crate::list::click_modifiers(ui);
+        if let Some(k) = ev.clicked.or(ev.picked.filter(|_| ev.context.is_none())) {
+            let at = rows[k];
+            if mods.shift {
+                let a = self
+                    .anchor
+                    .and_then(|a| rows.iter().position(|r| *r == a))
+                    .unwrap_or(k);
+                self.marked = rows[a.min(k)..=a.max(k)].iter().copied().collect();
+            } else if mods.command && ev.clicked.is_some() {
+                if !self.marked.remove(&at) {
+                    self.marked.insert(at);
+                }
+                self.anchor = Some(at);
+            } else {
+                self.marked = [at].into();
+                self.anchor = Some(at);
+            }
+        }
+        if ev.focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            self.marked = rows.iter().copied().collect();
+        }
+        // A right-click on a row that isn't picked picks it alone; the menu acts on the picked.
+        if let Some((k, at)) = ev.context {
+            if !self.marked.contains(&rows[k]) {
+                self.marked = [rows[k]].into();
+                self.anchor = Some(rows[k]);
+            }
+            self.menu = Some(at);
+        }
+        // The same menu from the keys (the Menu key, Shift+F10), under the focused row.
+        if ev.focused
+            && self.menu.is_none()
+            && let Some(s) = self.rows.selected.filter(|s| *s < rows.len())
+            && ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu)
+            })
+        {
+            let top = body.top() + s.saturating_sub(self.rows.first) as f32 * ROW;
+            let under = winui::rect(Rect::from_min_size(
+                pos2(body.left() + 40.0, top),
+                vec2(1.0, ROW),
+            ));
+            self.menu = Some(if winui::rtl() {
+                under.right_bottom()
+            } else {
+                under.left_bottom()
+            });
+        }
+        // Tick (true) or untick every picked row: Space on one of them, or the menu.
+        let mut group = None;
+        if let Some(at) = self.menu {
+            let any = !self.marked.is_empty();
+            // i18n: Link grabber, right-click menu of the highlighted rows: tick them (their links will be downloaded)
+            let check = crate::i18n::mark("&Check");
+            // i18n: Link grabber, right-click menu of the highlighted rows: untick them (their links will be left out)
+            let uncheck = crate::i18n::mark("&Uncheck");
+            let entries = [
+                MenuEntry::Item(check, true, any, false),
+                MenuEntry::Item(uncheck, false, any, false),
+            ];
+            match crate::chrome::popup(
+                ui.ctx(),
+                MenuKind::Context,
+                "grabber-menu",
+                at,
+                &entries,
+                &|_| None,
+            ) {
+                PopupResult::Open | PopupResult::Neighbor(_) => {}
+                PopupResult::Chosen(on) => {
+                    group = Some(on);
+                    self.menu = None;
+                }
+                PopupResult::Dismissed => self.menu = None,
+            }
+        }
+        let space_on_picked = ev
+            .space
+            .is_some_and(|k| self.marked.len() > 1 && self.marked.contains(&rows[k]));
+        if space_on_picked {
+            // All ticked: untick them; else tick them all (as a package's box does its links).
+            let all = self.marked.iter().all(|r| match *r {
+                Row::Pkg(n) => view.packages[n].on == view.packages[n].links,
+                Row::Link(i) => self.links[i].on,
+            });
+            group = Some(!all);
+        } else if let Some(k) = ev.space.or(ev.double_clicked) {
             match rows[k] {
                 Row::Pkg(n) if ev.double_clicked == Some(k) => flip = Some(n),
                 Row::Pkg(n) => toggle_pkg = Some(n),
@@ -1287,10 +1500,41 @@ impl Grabber {
         if let Some(i) = toggle_link {
             self.links[i].on = !self.links[i].on;
         }
+        if let Some(on) = group {
+            self.tick_marked(on);
+        }
     }
 
-    /// The selected package's name, folder, password and what happens to its archives.
-    fn package_box(&mut self, ui: &mut Ui, o: Pos2) {
+    /// Ticks (`on`) or unticks the picked rows (#715): a package's links that show, as its own
+    /// box does, and each link.
+    fn tick_marked(&mut self, on: bool) {
+        let packages: std::collections::HashSet<usize> = self
+            .marked
+            .iter()
+            .filter_map(|r| match *r {
+                Row::Pkg(n) => Some(n),
+                Row::Link(_) => None,
+            })
+            .collect();
+        let (pages, images) = (self.hide_pages, self.hide_images);
+        for (i, l) in self.links.iter_mut().enumerate() {
+            let in_package = packages.contains(&l.pkg) && !l.hidden(pages, images);
+            if in_package || self.marked.contains(&Row::Link(i)) {
+                l.on = on;
+            }
+        }
+    }
+
+    /// The selected package's name, folder, password and what happens to its archives, in a
+    /// window `w` points wide (#714: its boxes take what it has beyond its least).
+    fn package_box(&mut self, ui: &mut Ui, o: Pos2, w: f32) {
+        // The fields' right edge (the box's, less its padding).
+        let right = w - 19.0;
+        // What the desktop's window has beyond its least: the password's half of it.
+        let dw = (w - LEAST[0]).max(0.0);
+        let phone = crate::app::phone::active(ui.ctx());
+        // A phone's rows below the name: the password has its own (`PHONE_PASSWORD_ROW`).
+        let s = if phone { PHONE_PASSWORD_ROW } else { 0.0 };
         let p = ui.painter().clone();
         // A package has a row when some of its links show.
         let shown = self.shown();
@@ -1304,7 +1548,7 @@ impl Grabber {
         let cw = winui::text_width(&p, caption);
         winui::group_box(
             &p,
-            r(o, 11.0, 330.0, 618.0, 106.0),
+            r(o, 11.0, 330.0, w - 22.0, 106.0 + phone_extra(ui.ctx())),
             Some((o.x + 18.0, o.x + 22.0 + cw)),
         );
         text(&p, o.x + 20.0, o.y + 334.0, caption, LIGHT_TEXT());
@@ -1361,17 +1605,21 @@ impl Grabber {
         };
         // Row 1: the name, then the password.
         label(ui, 21.0, 360.0, name_label, bx - 4.0);
-        let pw_x = 340.0;
-        let pbx = (pw_x + wide(pw_label) + 8.0).min(470.0);
-        let named = winui::edit_light(
-            ui,
-            r(o, bx, 345.0, pw_x - 12.0 - bx, 23.0),
-            name,
-            enabled,
-            false,
-        );
-        label(ui, pw_x, 360.0, pw_label, pbx - 4.0);
-        let pw = winui::password_light(ui, r(o, pbx, 345.0, 621.0 - pbx, 23.0), password, enabled);
+        // On a phone the password goes under the name, in the labels' column.
+        let (pw_x, pw_y) = if phone {
+            (21.0, 345.0 + s)
+        } else {
+            (340.0 + dw / 2.0, 345.0)
+        };
+        let pbx = if phone {
+            bx
+        } else {
+            (pw_x + wide(pw_label) + 8.0).min(470.0 + dw / 2.0)
+        };
+        let name_w = if phone { right - bx } else { pw_x - 12.0 - bx };
+        let named = winui::edit_light(ui, r(o, bx, 345.0, name_w, 23.0), name, enabled, false);
+        label(ui, pw_x, pw_y + 15.0, pw_label, pbx - 4.0);
+        let pw = winui::password_light(ui, r(o, pbx, pw_y, right - pbx, 23.0), password, enabled);
         // i18n: what a screen reader calls Link grabber's password box
         let pw_name = crate::i18n::t("Archive password");
         ui.ctx().accesskit_node_builder(pw.id, |n| {
@@ -1381,12 +1629,12 @@ impl Grabber {
             n.set_author_id("grabber-password");
         });
         // Row 2: the folder, and Browse.
-        label(ui, 21.0, 391.0, folder_label, bx - 4.0);
+        label(ui, 21.0, 391.0 + s, folder_label, bx - 4.0);
         // i18n: verb: choose a folder
         let bw = winui::button_width(&p, "Browse", 73.0);
         let typed = winui::edit_light(
             ui,
-            r(o, bx, 376.0, 621.0 - bw - 8.0 - bx, 23.0),
+            r(o, bx, 376.0 + s, right - bw - 8.0 - bx, 23.0),
             folder,
             enabled,
             false,
@@ -1401,16 +1649,16 @@ impl Grabber {
                 ui,
                 &p,
                 o.x + bx + 5.0,
-                o.y + 391.0,
+                o.y + 391.0 + s,
                 each,
                 winui::MUTED(),
-                o.x + 621.0 - bw - 12.0,
+                o.x + right - bw - 12.0,
                 "grabber-each",
             );
         }
         let browse = winui::button_light(
             ui,
-            r(o, 621.0 - bw, 377.0, bw, 21.0),
+            r(o, right - bw, 377.0 + s, bw, 21.0),
             "Browse",
             if enabled {
                 ButtonKind::Normal
@@ -1436,13 +1684,27 @@ impl Grabber {
         let was = *extract;
         // i18n: Link grabber check box: extract the package's archives once they are downloaded
         let extract_label = crate::i18n::mark("Extract when done");
-        winui::checkbox_light(ui, o + vec2(21.0, 411.0), extract, extract_label, enabled);
+        winui::checkbox_light(
+            ui,
+            o + vec2(21.0, 411.0 + s),
+            extract,
+            extract_label,
+            enabled,
+        );
         let extract_now = *extract;
-        let next = 21.0 + 18.0 + wide(crate::i18n::t(extract_label)) + 24.0;
+        // On a phone, under it.
+        let delete_at = if phone {
+            vec2(21.0, 411.0 + s + PHONE_DELETE_ROW)
+        } else {
+            vec2(
+                21.0 + 18.0 + wide(crate::i18n::t(extract_label)) + 24.0,
+                411.0,
+            )
+        };
         // i18n: Link grabber check box: after extracting, the archives go to the Recycle Bin
         winui::checkbox_light(
             ui,
-            o + vec2(next, 411.0),
+            o + delete_at,
             delete,
             "Delete archives after extracting",
             enabled && extract_now,
@@ -1510,6 +1772,8 @@ pub fn state_of(e: &mdm_engine::Error) -> LinkState {
             _ => failed(e, None),
         },
         mdm_engine::Error::Throttled(..) => LinkState::Busy,
+        // A site's link that expired or was deleted (a WeTransfer transfer, #2706): its API's 404.
+        mdm_engine::Error::Refused(mdm_engine::Refusal::Expired { .. }) => LinkState::Offline(404),
         // i18n: Link grabber, a link's status: the remedy from the failure's sentence, for a site whose bot check lets only browsers through. The sentence, with the same advice, is the cell's hover tip
         mdm_engine::Error::BotCheck => failed(e, Some(crate::i18n::t("Alt+click the link"))),
         mdm_engine::Error::Refused(mdm_engine::Refusal::NeedsBrowser { .. }) => {
@@ -1520,7 +1784,7 @@ pub fn state_of(e: &mdm_engine::Error) -> LinkState {
         mdm_engine::Error::GotWebPage => failed(e, Some(crate::i18n::t("Open in browser"))),
         // i18n: Link grabber, a link's status: the remedy from the failure's sentence, for a download link that expired. The sentence is the cell's hover tip
         mdm_engine::Error::LinkExpired => failed(e, Some(crate::i18n::t("Refresh the address"))),
-        mdm_engine::Error::ChecksumMismatch(_) => {
+        mdm_engine::Error::ChecksumMismatch(_) | mdm_engine::Error::Undecodable { .. } => {
             // i18n: Link grabber, a link's status: the remedy from the failure's sentence, for a file whose checksum didn't match. The sentence is the cell's hover tip
             failed(e, Some(crate::i18n::t("Download it again")))
         }
@@ -1533,8 +1797,10 @@ pub fn state_of(e: &mdm_engine::Error) -> LinkState {
 /// A package's files (#1772) as Link grabber lists them, from what its site's API said (`from`:
 /// the address given, its agent and private mark): one package whose folder is the address's
 /// path under the download folder, each file with its folders inside it, its size and its
-/// site's digest, unticked, the package's page its referer. The Source line says what was left
-/// out, and that a gated repository needs an access token when there is none (`token`).
+/// site's digest, unticked, the package's page its referer. A Google Drive folder's (#2032):
+/// its folder's name the package's folder, each file named as Drive has it, ticked, with the
+/// browser's sign-in when it came with one (`from`'s cookies). The Source line says what was
+/// left out, and that a gated repository needs an access token when there is none (`token`).
 pub fn package_read(
     listed: Result<mdm_engine::hub::Package, mdm_engine::hub::HubError>,
     from: &Imported,
@@ -1557,8 +1823,23 @@ pub fn package_read(
         if p.capped { ", listed in part" } else { "" },
         if p.refused > 0 { ", some left out" } else { "" },
     );
+    let drive = p.site == mdm_engine::hub::Site::GoogleDrive;
     let mut notes = Vec::new();
-    if p.capped {
+    if p.capped && drive {
+        notes.push(crate::i18n::fmt(
+            // i18n: Link grabber's Source line: a Google Drive folder ({folder}: its name) in which a folder showed the most items Drive's page lists ({n}: 50), so it may hold more than are listed; what gets them all (Drive's own Download button, which makes a zip)
+            crate::i18n::t(
+                "{folder}: Google Drive's page lists only the first {n} items of a folder, so some may be missing; Drive's own Download gets the whole folder as a zip",
+            ),
+            &[
+                ("folder", &p.name),
+                (
+                    "n",
+                    &crate::i18n::integer(mdm_engine::sites::gdrive::FOLDER_PAGE as u64),
+                ),
+            ],
+        ));
+    } else if p.capped {
         notes.push(crate::i18n::fmt(
             crate::i18n::t("{folder}: only its first {n} files"),
             &[
@@ -1578,6 +1859,17 @@ pub fn package_read(
             &[("package", &p.name)],
         ));
     }
+    if p.not_files > 0 {
+        notes.push(crate::i18n::fmt(
+            &crate::i18n::tn(
+                p.not_files as u64,
+                // i18n: Link grabber's Source line: a Google Drive folder's ({package}: its name) items that aren't files to download (Google Forms, shortcuts, Google Sites) are left out; {n} how many
+                "{package}: {n} item left out, a Google Form, shortcut or Site isn't a file",
+                "{package}: {n} items left out, Google Forms, shortcuts and Sites aren't files",
+            ),
+            &[("package", &p.name)],
+        ));
+    }
     if p.gated && !token {
         notes.push(crate::i18n::fmt(
             // i18n: Link grabber's Source line: a gated Hugging Face repository ({package}: "owner/name"), whose files download only for an account that accepted its terms: where to give the account's access token (Options → Sites Logins, keep the names as the Options window shows them)
@@ -1593,14 +1885,23 @@ pub fn package_read(
         .into_iter()
         .map(|f| Imported {
             url: f.url.into(),
+            // A Drive file's link names nothing (`…/view`): its name is the folder's.
+            name: drive.then_some(f.name),
+            // And the package is named after the folder, not its page's address (an ID).
+            package: drive.then(|| p.name.clone()),
             referer: Some(page.clone()),
+            // The browser's Google sign-in, for a folder shared with the account only: its
+            // files are Drive's too.
+            cookies: if drive { from.cookies.clone() } else { None },
             user_agent: from.user_agent.clone(),
             private: from.private,
             folder: p.folder.clone(),
             within: f.folders,
             size: f.size,
             checksum: f.digest,
-            unticked: true,
+            // A repository's or a release's files are ticked as wanted (#1772); a folder's
+            // link is for its files (#2032).
+            unticked: !drive,
             ..Default::default()
         })
         .collect();
@@ -1614,9 +1915,21 @@ pub fn package_read(
 /// Why a package (#1772) couldn't be listed, as its row's status: the words the row shows and the
 /// whole sentence, a rate limit's with how long to wait.
 pub fn hub_state(e: &mdm_engine::hub::HubError) -> LinkState {
-    use mdm_engine::hub::HubError;
+    use mdm_engine::hub::{HubError, Site};
     let site = |s: mdm_engine::hub::Site| s.name();
     match e {
+        // Google Drive answers 429 to anyone, signed in or not.
+        HubError::Limited {
+            site: s @ Site::GoogleDrive,
+            ..
+        } => LinkState::Failed {
+            short: crate::i18n::t("Try again later").to_owned(),
+            full: crate::i18n::fmt(
+                // i18n: Link grabber, a Google Drive folder's status (the cell's hover tip): Drive ({site}: "Google Drive") answered that it gets too many requests from this computer
+                crate::i18n::t("{site} is getting too many requests from this computer: try again later."),
+                &[("site", site(*s))],
+            ),
+        },
         HubError::Limited { site: s, wait } => {
             let full = match wait {
                 Some(w) => crate::i18n::fmt(
@@ -1642,6 +1955,14 @@ pub fn hub_state(e: &mdm_engine::hub::HubError) -> LinkState {
                 full,
             }
         }
+        HubError::NotFound(s @ Site::GoogleDrive) => LinkState::Failed {
+            short: crate::i18n::t("Not found").to_owned(),
+            full: crate::i18n::fmt(
+                // i18n: Link grabber, the hover tip of a Google Drive folder's status ({site}: "Google Drive"): no folder at this link, or one the signed-in account may not open
+                crate::i18n::t("{site} has no such folder, or it isn't shared with you."),
+                &[("site", site(*s))],
+            ),
+        },
         HubError::NotFound(s) => LinkState::Failed {
             // i18n: Link grabber, a link's status: a Hugging Face repository or folder, or a GitHub release or tag, that isn't there. The sentence is the cell's hover tip
             short: crate::i18n::t("Not found").to_owned(),
@@ -1675,6 +1996,15 @@ pub fn hub_state(e: &mdm_engine::hub::HubError) -> LinkState {
                 full,
             }
         }
+        HubError::SignIn(_) => LinkState::Failed {
+            // i18n: Link grabber, a link's status: a Google Drive folder that isn't shared with everyone needs the browser's Google sign-in. The sentence is the cell's hover tip
+            short: crate::i18n::t("Needs a sign-in").to_owned(),
+            // i18n: Link grabber, the hover tip of a Google Drive folder's status: the folder isn't shared with everyone; how to send it with the browser's sign-in (the browser's right-click command, keep its name as the browser extension shows it)
+            full: crate::i18n::t(
+                "This Google Drive folder needs you to sign in: sign in to Google in your browser, then right-click the folder's link there and choose Download with Mister Download Manager.",
+            )
+            .to_owned(),
+        },
         HubError::Net(e) => state_of(e),
     }
 }
@@ -1702,7 +2032,61 @@ mod tests {
     }
 
     fn grabber() -> Grabber {
-        Grabber::new(PathBuf::from("D:\\dl"), Vec::new(), true, false)
+        Grabber::new(PathBuf::from("D:\\dl"), Vec::new(), true, false, None)
+    }
+
+    /// #715: the highlighted rows are ticked or unticked together, the rest left as they are; a
+    /// highlighted package's row takes its links, as its own box does.
+    #[test]
+    fn highlighted_rows_are_ticked_together() {
+        let mut g = grabber();
+        g.add(
+            vec![
+                link("https://dl.example.com/holiday.part1.rar", None),
+                link("https://dl.example.com/holiday.part2.rar", None),
+                link("https://files.example.org/a.bin", None),
+                link("https://files.example.org/b.bin", None),
+                link("https://files.example.org/c.bin", None),
+            ],
+            String::new(),
+            |_| false,
+        );
+        assert!(g.links.iter().all(|l| l.on));
+        let at = |g: &Grabber, name: &str| g.links.iter().position(|l| l.name == name).unwrap();
+        let (a, c) = (at(&g, "a.bin"), at(&g, "c.bin"));
+        g.marked = [Row::Link(a), Row::Link(c)].into();
+        g.tick_marked(false);
+        let on: Vec<&str> = g
+            .links
+            .iter()
+            .filter(|l| l.on)
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(on, ["holiday.part1.rar", "holiday.part2.rar", "b.bin"]);
+
+        // The volumes' package, highlighted with one of the unticked links.
+        let volumes = g.links[at(&g, "holiday.part1.rar")].pkg;
+        assert_ne!(
+            volumes, g.links[a].pkg,
+            "the volumes are a package of their own"
+        );
+        g.marked = [Row::Pkg(volumes), Row::Link(a)].into();
+        g.tick_marked(false);
+        let on: Vec<&str> = g
+            .links
+            .iter()
+            .filter(|l| l.on)
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(on, ["b.bin"]);
+        g.tick_marked(true);
+        let off: Vec<&str> = g
+            .links
+            .iter()
+            .filter(|l| !l.on)
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(off, ["c.bin"], "only the highlighted rows changed");
     }
 
     #[test]
@@ -2166,6 +2550,7 @@ mod tests {
             capped: false,
             refused: 2,
             gated: true,
+            not_files: 0,
         };
         *slot.lock().unwrap() = Some(package_read(Ok(package), &link(repo, None), false));
         let read = g.pages_read();
@@ -2225,6 +2610,108 @@ mod tests {
                 assert_eq!(short, "Try again later");
                 assert!(
                     full.contains("GitHub") && full.contains("2 minutes"),
+                    "{full}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// #2032: a Google Drive folder's link is listed, not looked up; its files come as one
+    /// package in the folder's name, ticked, named as Drive has them (their links name
+    /// nothing), in their subfolders, with the browser's sign-in the link came with. A folder
+    /// that isn't shared with everyone says how to send it with the sign-in.
+    #[test]
+    fn a_drive_folders_files_come_ticked_with_their_names() {
+        use mdm_engine::hub::{File, HubError, Package, Site};
+        let id = "1KpLl_1tcK0eeehzN980zbG-3M2nhbVks";
+        let folder = format!("https://drive.google.com/drive/folders/{id}?usp=sharing");
+        let sent = Imported {
+            cookies: Some("SID=x".into()),
+            ..link(&folder, None)
+        };
+        let mut g = grabber();
+        g.add(vec![sent.clone()], "Pasted".into(), |_| false);
+        assert!(g.to_check().is_empty(), "a folder isn't looked up");
+        let reads = g.to_read();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].2.cookies.as_deref(), Some("SID=x"));
+        let slot: Read = Default::default();
+        g.reading(reads[0].0, slot.clone());
+        let file = |n: &str, folders: &[&str], name: &str, size| File {
+            url: Url::parse(&format!(
+                "https://drive.google.com/file/d/{}{n}/view",
+                "1".repeat(30)
+            ))
+            .unwrap(),
+            folders: folders.iter().map(|f| (*f).to_owned()).collect(),
+            name: name.to_owned(),
+            size,
+            digest: None,
+        };
+        let package = Package {
+            site: Site::GoogleDrive,
+            name: "Holiday photos".into(),
+            page: Url::parse(&format!("https://drive.google.com/drive/folders/{id}")).unwrap(),
+            folder: vec!["Holiday photos".into()],
+            files: vec![
+                file("a", &[], "beach.jpg", Some(10)),
+                file("b", &["Day 2"], "hills.jpg", Some(20)),
+                file("c", &[], "Plan.docx", None),
+            ],
+            capped: true,
+            refused: 0,
+            gated: false,
+            not_files: 2,
+        };
+        *slot.lock().unwrap() = Some(package_read(Ok(package), &sent, false));
+        for (links, note) in g.pages_read() {
+            g.add(links, note, |_| false);
+        }
+        assert!(
+            g.source.contains("Holiday photos: 2 items left out"),
+            "{}",
+            g.source
+        );
+        assert!(g.source.contains("first 50 items"), "{}", g.source);
+        let files: Vec<&Link> = g.links.iter().skip(1).collect();
+        let names: Vec<String> = files.iter().map(|l| l.shown_name()).collect();
+        assert_eq!(names, ["beach.jpg", "Day 2/hills.jpg", "Plan.docx"]);
+        assert!(files.iter().all(|l| l.on), "a folder's files come ticked");
+        // The Doc's size comes with its export: it is looked up, the others aren't.
+        let to_check: Vec<String> = g.to_check().iter().map(|c| c.1.to_string()).collect();
+        assert_eq!(to_check.len(), 1);
+        assert!(to_check[0].ends_with("1c/view"), "{to_check:?}");
+        let dl = PathBuf::from("D:\\dl");
+        assert_eq!(
+            g.packages[files[0].pkg].folder,
+            dl.join("Holiday photos").display().to_string()
+        );
+        assert_eq!(g.packages[files[0].pkg].name, "Holiday photos");
+        let picked = g.picked();
+        assert_eq!(picked.len(), 1);
+        let hills = picked[0].links.iter().find(|l| l.1 == "hills.jpg").unwrap();
+        assert_eq!(hills.0.within, ["Day 2"]);
+        assert_eq!(hills.0.cookies.as_deref(), Some("SID=x"));
+        assert_eq!(
+            hills.0.referer.as_deref(),
+            Some(format!("https://drive.google.com/drive/folders/{id}").as_str())
+        );
+
+        // Not shared with everyone, sent without the browser's sign-in.
+        let mut g = grabber();
+        g.add(vec![link(&folder, None)], "Pasted".into(), |_| false);
+        let reads = g.to_read();
+        let slot: Read = Default::default();
+        g.reading(reads[0].0, slot.clone());
+        let e = HubError::SignIn(Site::GoogleDrive);
+        *slot.lock().unwrap() = Some(package_read(Err(e), &link(&folder, None), false));
+        assert!(g.pages_read().is_empty());
+        match &g.links[0].state {
+            LinkState::Failed { short, full } => {
+                assert_eq!(short, "Needs a sign-in");
+                assert!(
+                    full.contains("Download with Mister Download Manager"),
                     "{full}"
                 );
             }

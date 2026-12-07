@@ -618,6 +618,8 @@ impl<'a> Server<'a> {
                 None,
                 &asked,
                 self.opts.site_agent(),
+                // `http_client`'s: no download's cookie jar, the headers' own cookies.
+                None,
             )
             .send()
             .await?)
@@ -892,6 +894,8 @@ impl Fetch {
             server: None,
             finishing: None,
             kept: None,
+            checksum_warning: None,
+            mirrors: Vec::new(),
         }));
         let cancel = CancellationToken::new();
         let limiter = Arc::new(Limiter::new(opts.speed_limit));
@@ -1011,6 +1015,7 @@ impl Run {
                 downloaded: 0,
                 status: ConnStatus::Connecting,
                 speed: 0,
+                mirror: None,
             }];
         }
         for (entry, _) in files.into_iter().filter(|f| !f.1) {

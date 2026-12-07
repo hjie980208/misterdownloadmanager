@@ -240,12 +240,13 @@ pub struct Settings {
     pub double_click_open: bool,
     /// Ask before deleting downloads ("Don't show this dialog again" clears it). Off, Delete only
     /// takes downloads off the list: deleting files from the disk always asks (#1563).
-    ///
-    /// Its "Also delete the files from disk" is never remembered: it starts unticked, or ticked
-    /// for one Shift+Delete. Lists before #1563 saved the last answer as `delete_files_too`,
-    /// which made every later delete (and, with this off, one never asked) take the finished
-    /// files too; that key is no longer read, and goes with the next save.
     pub confirm_delete: bool,
+    /// The last confirmed ordinary Delete of only unfinished desktop downloads (#2045).
+    /// The old `delete_files_too` key applied to finished files too and is never read (#1563).
+    pub delete_unfinished_files: bool,
+    /// The phone's delete sheet's last answer: the finished files go too (asked again each
+    /// time; it only picks the choice shown first).
+    pub phone_delete_files: bool,
     /// Categories pane frame width (IDM: 143, frame x 6..149); dragged with the splitter.
     pub categories_width: u32,
     /// The main window as last left: position and size (x, y, width, height, in points at 100 %
@@ -316,6 +317,21 @@ pub struct Settings {
     /// The browser extension is offered at each start until a browser has it, unless "Don't ask
     /// again" was pressed (extension.rs).
     pub extension_never_ask: bool,
+    /// Mesa's software renderer was offered once, at a start drawn with Windows' WARP (#476,
+    /// softgl.rs); View → Draw with offers it from then on.
+    pub software_renderer_asked: bool,
+    /// Windows 7's copy on Windows 10 or later offered once to become the regular copy
+    /// (update.rs `offers_switch`, docs/windows-7.md); Help → Check for updates keeps updating it
+    /// to Windows 7's files after "Not now".
+    pub win7_switch_asked: bool,
+    /// The start's checks (#2544, startcheck.rs) whose window the user turned off with "Don't
+    /// show this again": their ids (selfcheck.rs `NEEDS`). Still checked and logged; not shown.
+    /// One found there again leaves the list: a new problem shows.
+    pub start_checks_off: Vec<String>,
+    /// What of MDM's is kept elsewhere because its own folder can't be written (#2544,
+    /// mdm_ipc::writable): the helpers' folder. Used again at the next start, forgotten once the
+    /// folder can be written again.
+    pub moved_places: Vec<mdm_ipc::writable::Moved>,
     /// General: offer to download (Download File Info) links of the listed file types copied
     /// to the clipboard. On by default: without the browser extension, copying a link is the
     /// quickest way in.
@@ -328,6 +344,10 @@ pub struct Settings {
     /// closing quits). On by default, for existing lists too, in every copy. Only where a tray
     /// shows MDM's icon.
     pub close_to_tray: bool,
+    /// General (macOS): "Hide the Dock icon when closing the main window": hidden to the menu
+    /// bar, MDM leaves the Dock too, while the menu bar shows its icon. Off by default (#1125:
+    /// the Dock icon is the way back when the menu bar's icon is hidden or off).
+    pub hide_dock_on_close: bool,
     /// General: "Show downloads when the notification area icon is clicked" (#1365): a click on
     /// the icon shows the downloads panel (traypanel.rs), a double click the window; unticked,
     /// the click shows the window again or hides it there, as before. Ticked for a new list; a
@@ -424,13 +444,20 @@ pub struct Settings {
     /// that names a download's server gives its number (`mdm_ipc::siterules::for_url`). A site
     /// rule's number of connections is the exception under its pattern.
     pub conn_exceptions: Vec<(String, u32)>,
-    /// Connection → Site rules (#1778): a User-Agent, the browser-like connection and request
-    /// headers by site pattern, the first rule that matches and sets each giving it. Their
-    /// numbers of connections are in `conn_exceptions`, which older versions read.
+    /// Connection → Site rules (#1778): a User-Agent, the browser-like connection, request
+    /// headers and a proxy (#1960) by site pattern, the first rule that matches and sets each
+    /// giving it. Their numbers of connections are in `conn_exceptions`, which older versions
+    /// read. A rule's proxy password is kept as the other secrets are (`sealed_rules`).
+    #[serde(with = "sealed_rules")]
     pub site_rules: Vec<mdm_ipc::siterules::SiteRule>,
     /// Proxy / Socks: 0 none, 1 system, 2 automatic script, 3 manual.
     pub proxy_from_browser: bool,
     pub proxy_mode: u8,
+    /// "No proxy/socks" was chosen on the Proxy / Socks page (#1616): clicked, or the browser
+    /// box unticked while it was on. yt-dlp and gallery-dl then go direct too (`Proxy::Direct`).
+    /// The untouched default, and a list saved before this setting (`proxy_mode: 0` says
+    /// nothing about who set it), keep them on the system's proxy, as before.
+    pub proxy_none_chosen: bool,
     pub proxy_script: String,
     pub proxy_host: String,
     pub proxy_port: String,
@@ -477,6 +504,11 @@ pub struct Settings {
     /// Windows account (`sealed_logins`).
     #[serde(with = "sealed_logins")]
     pub site_logins: Vec<(String, String, String)>,
+    /// HTTPS sites whose refused certificate the user chose "Always for this site" for (#1964),
+    /// pinned to `(host, port, sha256)`. Written even when empty: Options' OK applies only
+    /// the keys it changed (`merge_changes`), so a list emptied there must still be a key.
+    #[serde(default)]
+    pub allowed_certs: Vec<mdm_engine::AllowedCert>,
     /// Options → Accounts (#44): debrid service accounts, in the order they are asked.
     pub debrid_accounts: Vec<DebridAccount>,
     /// "Download supported file-host links through these accounts".
@@ -498,9 +530,38 @@ pub struct Settings {
     /// Where it listens: "" every local network address, `127.0.0.1` this computer only, or
     /// one address (`mdm_remote::addrs::chosen`).
     pub remote_listen: String,
-    /// Torrents keep sharing after they finish (D-018: off; a finished torrent stops, like any
-    /// download).
+    /// Options → Remote → aria2 RPC... (#2171, beyond IDM): programs that speak aria2's RPC
+    /// (AriaNg, browser add-ons that send to aria2, scripts) hand downloads to MDM
+    /// (crates/aria2). Off by default.
+    pub aria2_on: bool,
+    /// Its port (aria2's own, 6800, by default).
+    pub aria2_port: u16,
+    /// The secret every call carries (`token:<secret>`): made the first time it is turned on.
+    /// In the system's keychain on disk, as the other passwords (`for_disk`), else sealed.
+    #[serde(with = "sealed")]
+    pub aria2_token: String,
+    /// Calls from the local network too, on Remote's Listen on addresses (else 127.0.0.1 only).
+    pub aria2_network: bool,
+    /// Web pages of other sites may call it (AriaNg in a browser tab), with the secret.
+    pub aria2_pages: bool,
+    /// Torrents keep sharing after they finish (D-018, as changed in #2577: on, with guard
+    /// rails: a share ratio of 1.00, at most half the measured upload, never on a metered
+    /// connection). It applies once the person was asked ([`Self::shares_finished`]).
     pub torrent_keep_sharing: bool,
+    /// The question "Keep sharing?" was answered, or sharing was switched in Torrent settings
+    /// (#2577): until then a finished torrent waits, not shared, and the question comes up. False
+    /// in lists saved before it too, so everyone is asked once.
+    pub torrent_share_asked: bool,
+    /// Torrent settings → "Use at most half of my upload speed" (#2577): the upload of all
+    /// torrents together stays under half the connection's measured upload speed
+    /// (`crate::sharecap`). On by default; the person's own upload limit, when lower, wins.
+    pub torrent_upload_auto: bool,
+    /// The upload speeds measured, one per network (`crate::sharecap::Measured`), so a known
+    /// network isn't measured again for a day.
+    pub torrent_upload_measured: Vec<crate::sharecap::Measured>,
+    /// Torrent settings → "Pause sharing on metered connections" (#2577): mobile data, a phone's
+    /// hotspot, a Wi-Fi marked as metered (on a phone: anything but Wi-Fi). On by default.
+    pub torrent_metered_pause: bool,
     /// Torrent settings' "Open magnet links and .torrent files with Mister Download Manager":
     /// the system opens them with MDM (D-018: opt-in, current user), and the browser hands a
     /// .torrent download over (#1058: off, it stays with the browser for the user's own torrent
@@ -514,6 +575,11 @@ pub struct Settings {
     /// says nothing (`settle_torrent_handler`).
     #[serde(rename = "torrent_associations", skip_serializing)]
     pub torrent_associations_before: bool,
+    /// Torrent settings → "Save .torrent links as a normal download" (#1958): off by default.
+    /// On, `http` and `https` links to `.torrent` files from the browser or Add URL download as
+    /// normal files instead of opening Add torrent; magnet links and local `.torrent` files stay
+    /// in Add torrent.
+    pub torrent_save_file: bool,
     /// Torrent settings → Network (#40, `torrent_config`): accept incoming connections, map
     /// the port with the router's UPnP, a fixed port (0: any, picked at each start), the DHT,
     /// finding peers on the local network.
@@ -536,15 +602,18 @@ pub struct Settings {
     pub torrent_public_trackers: bool,
     /// That list's address (empty: `mdm_torrent::public_trackers::DEFAULT_LIST`).
     pub torrent_public_trackers_url: String,
+    /// Torrent settings → user's own trackers (#1959): empty by default, added to every new
+    /// public torrent (never to private torrents).
+    pub torrent_extra_trackers: Vec<String>,
     /// Stop the torrent engine when no torrent runs (it stops listening; new settings apply).
     pub torrent_stop_idle: bool,
     /// Torrent settings → "Limit uploading to [n] KBytes/sec" for all torrents together (#39;
     /// off by default: a torrent's own limit, in its progress window, still applies).
     pub torrent_upload_on: bool,
     pub torrent_upload_kb: u64,
-    /// Torrent settings → seeding limits (#39), both off by default (D-018: sharing is the
-    /// user's choice): stop sharing a finished torrent at a share ratio (in hundredths: 200 is
-    /// 2.00), or after so many minutes of sharing.
+    /// Torrent settings → seeding limits (#39): stop sharing a finished torrent at a share ratio
+    /// (in hundredths: 100 is 1.00; on at 1.00 by default since #2577), or after so many minutes
+    /// of sharing (off by default). Lists saved before keep their own.
     pub torrent_stop_ratio_on: bool,
     pub torrent_stop_ratio: u32,
     pub torrent_stop_minutes_on: bool,
@@ -571,6 +640,13 @@ pub struct Settings {
     /// Download video from a page → Split into chapters: split video into multiple files based on
     /// chapters (with ffmpeg). Off; a settings file from before has none: off.
     pub video_split_chapters: bool,
+    /// Download video from a page → the video's thumbnail as an audio file's cover (#1962, with
+    /// ffmpeg). On; a settings file from before has none: on.
+    pub video_cover: bool,
+    /// Options → Regional → the sound language videos come in when they have several (#1961:
+    /// dubbed ones), for every video and playlist: a language's code (`de`, `pt-BR`); empty, the
+    /// default, for each video's original.
+    pub video_sound_language: String,
     /// Options → Sites Logins → Cookies for video sites (#229): the browser whose cookies
     /// yt-dlp reads on this computer when the extension passed none (yt-dlp's name: `firefox`,
     /// `chrome`...; empty: off, the default), and its profile (a name or a folder; empty: the
@@ -584,6 +660,8 @@ pub struct Settings {
     /// Options → Archives (#37): extract an archive when its download completes (a Link grabber
     /// package says so itself). Off, as a browser leaves archives alone.
     pub extract_auto: bool,
+    /// Skip the missing 7-Zip reminder after automatic extraction. Manual Extract still explains the failure.
+    pub hide_auto_7zip_notice: bool,
     /// Then move the archive (every volume of it) to the Recycle Bin (the Trash). Off.
     pub extract_delete: bool,
     /// Extract in place with HatchZip when it is installed: the archive is removed while its
@@ -608,6 +686,9 @@ pub struct Settings {
     pub grabber_check: bool,
     /// Link grabber: web pages hidden (IDM's "Hide HTML files"). On.
     pub grabber_hide_pages: bool,
+    /// Link grabber's window as the user last sized it (#714): its client, width and height in
+    /// the layout's points (the same at any interface size). None: its least size.
+    pub grabber_size: Option<[u32; 2]>,
     /// Link grabber (#1774): how many levels of subfolders an FTP folder or a web server's
     /// listing ("Index of") given to it is read into, 0 for the folder's own files only (at most
     /// `mdm_engine::folder::MAX_DEPTH`). 3.
@@ -620,6 +701,25 @@ pub struct Settings {
     pub cnl_on: bool,
     /// Click'n'Load: the sites asked about, each allowed (true) or blocked, by host.
     pub cnl_sites: Vec<(String, bool)>,
+    /// Settings this version doesn't know, as they were read (#1891): a newer MDM's, from its
+    /// list or from imported settings (settingsio.rs). Written back as they came, so they are
+    /// there once MDM is updated, and an older copy opening a newer list doesn't drop them.
+    /// Names no MDM reads any more ([`RETIRED`]) are dropped as they're read.
+    #[serde(flatten, deserialize_with = "without_retired")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Setting names no MDM reads any more (each says so where it was replaced): read into nothing,
+/// so the next save drops them and an import never carries them.
+pub const RETIRED: &[&str] = &["delete_files_too", "keep_private_downloads", "ftp_pasv"];
+
+fn without_retired<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
+    let mut extra =
+        <serde_json::Map<String, serde_json::Value> as serde::Deserialize>::deserialize(d)?;
+    extra.retain(|k, _| !RETIRED.contains(&k.as_str()));
+    Ok(extra)
 }
 
 /// Options → File types defaults (IDM 6.42), shared with the browser host (mdm_ipc::capture).
@@ -669,6 +769,8 @@ impl Default for Settings {
             hold_popups: true,
             double_click_open: false,
             confirm_delete: true,
+            delete_unfinished_files: false,
+            phone_delete_files: false,
             categories_width: 143,
             window: None,
             window_maximized: false,
@@ -695,10 +797,15 @@ impl Default for Settings {
             language_asked: false,
             helpers_asked: false,
             extension_never_ask: false,
+            software_renderer_asked: false,
+            win7_switch_asked: false,
+            start_checks_off: Vec::new(),
+            moved_places: Vec::new(),
             clipboard_autostart: true,
             minimize_to_tray: true,
             tray_panel: true,
             close_to_tray: true,
+            hide_dock_on_close: false,
             keep_private_downloads: true,
             private_notice_shown: false,
             show_hide_hotkey: String::new(),
@@ -737,6 +844,7 @@ impl Default for Settings {
             site_rules: Vec::new(),
             proxy_from_browser: true,
             proxy_mode: 0,
+            proxy_none_chosen: false,
             proxy_script: String::new(),
             proxy_host: String::new(),
             proxy_port: String::new(),
@@ -758,6 +866,7 @@ impl Default for Settings {
             net_adapter: String::new(),
             ftp_passive: true,
             site_logins: Vec::new(),
+            allowed_certs: Vec::new(),
             debrid_accounts: Vec::new(),
             debrid_on: true,
             debrid_torrents: false,
@@ -766,9 +875,19 @@ impl Default for Settings {
             remote_on: false,
             remote_port: mdm_remote::PORT,
             remote_listen: String::new(),
-            torrent_keep_sharing: false,
+            aria2_on: false,
+            aria2_port: mdm_aria2::PORT,
+            aria2_token: String::new(),
+            aria2_network: false,
+            aria2_pages: false,
+            torrent_keep_sharing: true,
+            torrent_share_asked: false,
+            torrent_upload_auto: true,
+            torrent_upload_measured: Vec::new(),
+            torrent_metered_pause: true,
             torrent_associations: None,
             torrent_associations_before: false,
+            torrent_save_file: false,
             torrent_incoming: true,
             torrent_upnp: true,
             torrent_port: 0,
@@ -779,11 +898,12 @@ impl Default for Settings {
             torrent_blocklist: String::new(),
             torrent_public_trackers: false,
             torrent_public_trackers_url: String::new(),
+            torrent_extra_trackers: Vec::new(),
             torrent_stop_idle: true,
             torrent_upload_on: false,
             torrent_upload_kb: 100,
-            torrent_stop_ratio_on: false,
-            torrent_stop_ratio: 200,
+            torrent_stop_ratio_on: true,
+            torrent_stop_ratio: 100,
             torrent_stop_minutes_on: false,
             torrent_stop_minutes: 1440,
             update_check: true,
@@ -795,10 +915,13 @@ impl Default for Settings {
             video_subs: Default::default(),
             video_chapters: true,
             video_split_chapters: false,
+            video_cover: true,
+            video_sound_language: String::new(),
             video_cookies: String::new(),
             video_cookies_profile: String::new(),
             ytdlp_config: false,
             extract_auto: false,
+            hide_auto_7zip_notice: false,
             extract_delete: false,
             extract_in_place: false,
             seven_zip_path: String::new(),
@@ -807,10 +930,12 @@ impl Default for Settings {
             test_archives_gb: 4,
             grabber_check: true,
             grabber_hide_pages: true,
+            grabber_size: None,
             grabber_depth: 3,
             grabber_types: String::new(),
             cnl_on: false,
             cnl_sites: Vec::new(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -870,6 +995,17 @@ impl Settings {
             },
             &self.proxy_pass,
         );
+        disk.aria2_token = kept(
+            "aria2/token".into(),
+            &|| {
+                format!(
+                    "Mister Download Manager: {}",
+                    // i18n: the aria2 RPC's secret (Options → Remote → aria2 RPC) in the system's keychain (Credential Manager, the keyring): its name there
+                    crate::i18n::t("aria2 RPC secret")
+                )
+            },
+            &self.aria2_token,
+        );
         disk.archive_passwords = kept(
             "archives/passwords".into(),
             &|| {
@@ -886,6 +1022,27 @@ impl Settings {
                 format!("debrid/{}", a.id),
                 &|| format!("Mister Download Manager: {} ({})", a.service.name(), a.user),
                 &a.secret,
+            );
+        }
+        // A site rule's proxy password (#1960), by its site and proxy user.
+        for (rule, d) in self.site_rules.iter().zip(&mut disk.site_rules) {
+            if rule.proxy_pass.is_empty() {
+                continue;
+            }
+            d.proxy_pass = kept(
+                format!(
+                    "siteproxy/{:016x}",
+                    fnv(&format!("{}\n{}", rule.site.trim(), rule.proxy_user))
+                ),
+                &|| {
+                    format!(
+                        "Mister Download Manager: {} {} ({})",
+                        crate::i18n::t("proxy server"),
+                        rule.proxy.as_deref().unwrap_or_default(),
+                        rule.site.trim()
+                    )
+                },
+                &rule.proxy_pass,
             );
         }
         for ((site, user, pw), d) in self.site_logins.iter().zip(&mut disk.site_logins) {
@@ -1119,6 +1276,15 @@ impl Settings {
             blocklist,
             // The chosen network adapter (#35, #143); the session takes it again when it starts.
             bind: crate::torrents::route_bind(&own_route()).ok().flatten(),
+            // An off-screen test copy listens on loopback only (its test peers are there): a
+            // listener on every address makes Windows Firewall ask about each test build.
+            listen_ip: crate::offscreen()
+                .then_some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            // This crate's own tests run on a computer someone is using (`crate::hands_off`): a
+            // session one of them starts (a finished torrent seeding again, Add torrent's look at
+            // a magnet) stays on loopback, without the DHT, local discovery or trackers. On every
+            // address, it made Windows Firewall ask about each test build.
+            offline: cfg!(test),
             ..mdm_torrent::Config::new(state_dir)
         })
     }
@@ -1152,6 +1318,9 @@ impl Settings {
             // "Use proxy/socks from a browser's request": browsers use Windows' proxy settings,
             // so with no proxy of our own so do we (none set there: direct, as before).
             _ if self.proxy_from_browser => system(),
+            // #1616: chosen on purpose, the helpers go direct too; the untouched default leaves
+            // them on the system's proxy.
+            0 if self.proxy_none_chosen => Proxy::Direct,
             _ => Proxy::None,
         }
     }
@@ -1194,8 +1363,15 @@ impl Settings {
     /// Why a download from the browser can't start (#42): its proxy asks for a login that the
     /// VPN or proxy extension gives, which MDM can't have. Going around it would show the
     /// user's own address, so the download stops and says so.
-    pub fn browser_proxy_refused(&self, context: &mdm_ipc::Command) -> Option<String> {
-        (self.proxy_from_browser && context.proxy_login).then(|| {
+    /// A site rule's proxy for the download's address (#1960) is the user's choice for that site:
+    /// nothing is refused then.
+    pub fn browser_proxy_refused(
+        &self,
+        url: &url::Url,
+        context: &mdm_ipc::Command,
+    ) -> Option<String> {
+        let rule_says = self.site_settings(url).proxy.is_some();
+        (self.proxy_from_browser && context.proxy_login && !rule_says).then(|| {
             // i18n: an error: the browser's VPN or proxy extension logs in to its proxy itself, and MDM can't; Options → Proxy / Socks → Network adapter is where an adapter can be chosen
             crate::i18n::t(
                 "the browser's proxy (a VPN or proxy extension) asks for a login only that extension has: use the VPN's own app, or choose its network adapter in Options → Proxy / Socks",
@@ -1243,6 +1419,17 @@ impl Settings {
     /// What the site rules and the exceptions give a download from `url` (#1778).
     pub fn site_settings(&self, url: &url::Url) -> mdm_ipc::siterules::Applied {
         mdm_ipc::siterules::for_url(&self.site_rules, &self.conn_exceptions, url)
+    }
+
+    /// The proxy for a download from `url` that came with `context`, before its own (its
+    /// Properties → Connection..., `requestedit::apply_own`): the first site rule that names it
+    /// and sets a proxy (#1960), else Options' ([`Self::proxy_for`]: the browser's, or Proxy /
+    /// Socks). Options' network adapter holds it all the same (`Options::route`).
+    pub fn download_proxy(&self, url: &url::Url, context: &mdm_ipc::Command) -> mdm_engine::Proxy {
+        match self.site_settings(url).proxy {
+            Some(rule) => mdm_tools::proc::rule_proxy(&rule),
+            None => self.proxy_for(context),
+        }
     }
 
     /// The Sites Logins entry for `url`: its site/path is a prefix of the address (without the
@@ -1336,6 +1523,13 @@ impl Settings {
                 .torrent_stop_minutes_on
                 .then(|| u64::from(self.torrent_stop_minutes.max(1)) * 60),
         }
+    }
+
+    /// Finished torrents go on sharing by themselves: "Keep sharing" is on and the person was
+    /// asked (#2577), or chose it in Torrent settings. Until then a finished torrent waits for the
+    /// answer, not shared.
+    pub fn shares_finished(&self) -> bool {
+        self.torrent_keep_sharing && self.torrent_share_asked
     }
 
     /// Torrent settings' upload limit for all torrents together, bytes/s (None: off).
@@ -1501,12 +1695,30 @@ impl Settings {
 }
 
 /// Keep every yt-dlp run on Options' cookies for video sites (cheap when they didn't change)
-/// and on Use my yt-dlp config file, and every video started on Embed chapters (#827).
+/// and on Use my yt-dlp config file, every video started on Embed chapters (#827) and every
+/// sound on its cover (#1962), and the sound language chosen in Options (#1961).
 pub fn share_video_settings(s: &Settings) {
     mdm_tools::proc::set_browser_cookies(s.video_cookies());
     mdm_tools::proc::set_user_config(s.ytdlp_config);
+    // The browsers' User-Agent list and the sites' own, kept in the tools folder (#2559).
+    mdm_tools::agents::use_tools_folder();
     mdm_tools::video::set_chapters(s.video_chapters);
     mdm_tools::video::set_split_chapters(s.video_split_chapters);
+    mdm_tools::video::set_cover(s.video_cover);
+    // Shared at every frame: written only when it changed.
+    if *SOUND_LANGUAGE.read().unwrap_or_else(|e| e.into_inner()) != s.video_sound_language {
+        *SOUND_LANGUAGE.write().unwrap_or_else(|e| e.into_inner()) = s.video_sound_language.clone();
+    }
+}
+
+/// Options' sound language for videos (#1961), as `share_video_settings` last shared it.
+static SOUND_LANGUAGE: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// The sound language videos come in when they have several (#1961, Options → Regional): a
+/// language's code, or none for each video's original.
+pub fn sound_language() -> Option<String> {
+    let l = SOUND_LANGUAGE.read().unwrap_or_else(|e| e.into_inner());
+    mdm_tools::resolve::language_code(&l)
 }
 
 /// The network adapter MDM's connections go through now (#35).
@@ -1563,12 +1775,41 @@ impl Settings {
                     url: self.public_trackers_list().to_owned(),
                     dir,
                 }),
+            // User's own trackers for new public torrents (#1959).
+            extra_trackers: self.torrent_extra_trackers.clone(),
             // Site rules and exceptions (#1778): the command line asks a site as the app does.
             sites: mdm_cli::SiteRules {
                 rules: self.site_rules.clone(),
                 exceptions: self.conn_exceptions.clone(),
             },
         }
+    }
+}
+
+impl Settings {
+    /// Pin `sha256` for `(host, port, problem)` (#1964), replacing any previous certificate for
+    /// that site and refusal reason.
+    pub fn allow_cert(
+        &mut self,
+        host: String,
+        port: u16,
+        sha256: String,
+        problem: mdm_engine::CertProblem,
+    ) {
+        if !problem.can_allow() {
+            return;
+        }
+        let host = host.to_ascii_lowercase();
+        let sha256 = sha256.to_ascii_lowercase();
+        self.allowed_certs.retain(|c| {
+            !(c.port == port && c.host.eq_ignore_ascii_case(&host) && c.problem == problem)
+        });
+        self.allowed_certs.push(mdm_engine::AllowedCert {
+            host,
+            port,
+            sha256,
+            problem,
+        });
     }
 }
 
@@ -1590,6 +1831,20 @@ pub fn own_net() -> mdm_engine::Options {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn older_preferences_keep_the_dock_visible() {
+        use super::Settings;
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.hide_dock_on_close);
+        let custom: Settings = serde_json::from_value(serde_json::json!({
+            "hide_dock_on_close": true
+        }))
+        .unwrap();
+        assert!(custom.hide_dock_on_close);
+        let saved = serde_json::to_value(&custom).unwrap();
+        assert_eq!(custom, serde_json::from_value(saved).unwrap());
+    }
 
     /// #1776: the public tracker list is off by default, its address the default list's; the
     /// default list is saved as none given, another address as typed (trimmed).
@@ -1629,6 +1884,29 @@ mod tests {
         net.public_list = "  ".into();
         net.apply(&mut s);
         assert_eq!(s.public_trackers_list(), DEFAULT_LIST);
+    }
+
+    /// #1959: user's own trackers are empty by default and round-trip through Net and JSON.
+    #[test]
+    fn own_trackers_are_empty_by_default_and_round_trip() {
+        use super::Settings;
+        use crate::torrentdlg::Net;
+        let old: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        let mut s = Settings::default();
+        assert!(old.torrent_extra_trackers.is_empty());
+        assert!(s.torrent_extra_trackers.is_empty());
+        let mut net = Net::of(&s);
+        assert!(net.extra_trackers.is_empty());
+        let want = vec![
+            "http://t.example/announce".to_owned(),
+            "udp://t.example:1337/announce".to_owned(),
+        ];
+        net.extra_trackers = want.clone();
+        net.apply(&mut s);
+        assert_eq!(s.torrent_extra_trackers, want);
+        let again: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(again.torrent_extra_trackers, want);
+        assert_eq!(again.cli_net().extra_trackers, want);
     }
 
     /// #1966: a settings file from before has only the bool (shown normally, never minimized);
@@ -1977,6 +2255,11 @@ mod tests {
             (c.port, c.listen, c.dht, c.lsd),
             (Some(51413), true, true, true)
         );
+        // Torrent settings as they are, but a test's session never leaves this computer.
+        assert!(
+            c.offline,
+            "a test's torrent session listens on loopback only"
+        );
     }
 
     /// #1058: the browser integration (the native host, mdm_ipc::capture::CaptureRules) reads
@@ -2005,6 +2288,52 @@ mod tests {
             assert_eq!(r.takes_torrents(), on);
             assert_eq!(r.capture_min_kb, 7);
         }
+        let save_file = Settings {
+            torrent_associations: Some(false),
+            torrent_save_file: true,
+            ..Settings::default()
+        };
+        let r = read(&save_file);
+        assert_eq!(r.torrent_handler, Some(false));
+        assert!(r.torrent_save_file);
+        assert!(r.takes_torrents());
+        // Magnet links stay with the user's own torrent program (#1958).
+        assert!(!r.takes_magnets());
+    }
+
+    /// #1616: "No proxy/socks" chosen on purpose is told apart from the untouched default: only
+    /// the choice keeps yt-dlp and gallery-dl direct (`Proxy::Direct`). A list from before (no
+    /// such key) reads as before, and the choice is kept across a save.
+    #[test]
+    fn no_proxy_chosen_is_told_apart_from_the_default() {
+        use mdm_engine::Proxy;
+        let read = |json: serde_json::Value| serde_json::from_value::<Settings>(json).unwrap();
+        // The untouched default: the browser box ticked, so the system's settings, as before.
+        assert_eq!(Settings::default().proxy(), Proxy::System);
+        // A list saved before #1616 with the box unticked: no proxy, the helpers as before.
+        let old = read(serde_json::json!({"proxy_mode": 0, "proxy_from_browser": false}));
+        assert!(!old.proxy_none_chosen);
+        assert_eq!(old.proxy(), Proxy::None);
+        let chosen = read(serde_json::json!({
+            "proxy_mode": 0,
+            "proxy_from_browser": false,
+            "proxy_none_chosen": true,
+        }));
+        assert_eq!(chosen.proxy(), Proxy::Direct);
+        assert!(!chosen.follows_system());
+        let saved = serde_json::to_value(&chosen).unwrap();
+        assert_eq!(saved["proxy_none_chosen"], true);
+        assert_eq!(read(saved).proxy(), Proxy::Direct);
+        // The browser box ticked: the browser's (Windows') proxy, as before, chosen or not.
+        let mut s = chosen.clone();
+        s.proxy_from_browser = true;
+        assert_eq!(s.proxy(), Proxy::System);
+        // Another mode: that mode's proxy; a manual one with no address typed: none, as before.
+        s.proxy_from_browser = false;
+        s.proxy_mode = 1;
+        assert_eq!(s.proxy(), Proxy::System);
+        s.proxy_mode = 3;
+        assert_eq!(s.proxy(), Proxy::None);
     }
 
     /// #1581: private-window downloads are kept in the list by default, for a new list and for
@@ -2383,6 +2712,7 @@ mod tests {
                 user_agent: "Rule/1".into(),
                 browser_like: true,
                 headers: vec![("X-A".into(), "1".into())],
+                ..Default::default()
             }],
             ..Settings::default()
         };
@@ -2397,6 +2727,93 @@ mod tests {
             serde_json::from_str(r#"{"conn_exceptions": [["ftp.slow.org", 1]]}"#).unwrap();
         assert!(old.site_rules.is_empty());
         assert_eq!(old.connections_for(&url("ftp://ftp.slow.org/a")), 1);
+    }
+
+    /// #1960: which proxy a download gets before its own: the first rule that names its site
+    /// and sets one (its own proxy with its login, or none), above Options' and the browser's;
+    /// Options' for every other site.
+    #[test]
+    fn a_site_rules_proxy_comes_before_options() {
+        use mdm_engine::Proxy;
+        use mdm_ipc::siterules::SiteRule;
+        let url = |u: &str| url::Url::parse(u).unwrap();
+        let s = Settings {
+            proxy_mode: 3,
+            proxy_host: "10.0.0.9".into(),
+            proxy_port: "3128".into(),
+            proxy_http: true,
+            proxy_https: true,
+            proxy_from_browser: true,
+            site_rules: vec![
+                SiteRule {
+                    site: "direct.example.test".into(),
+                    proxy: Some(String::new()),
+                    ..Default::default()
+                },
+                SiteRule {
+                    site: "*.example.test".into(),
+                    proxy: Some("socks5://127.0.0.1:1080".into()),
+                    proxy_user: "ann".into(),
+                    proxy_pass: "pw".into(),
+                    ..Default::default()
+                },
+                SiteRule {
+                    site: "agent.other.test".into(),
+                    user_agent: "A/1".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Settings::default()
+        };
+        let none = mdm_ipc::Command::default();
+        let options = s.proxy();
+        assert!(matches!(options, Proxy::Manual { .. }));
+        assert_eq!(
+            s.download_proxy(&url("https://dl.example.test/f"), &none),
+            Proxy::Manual {
+                url: "socks5://127.0.0.1:1080".into(),
+                login: Some(("ann".into(), "pw".into())),
+                http: true,
+                https: true,
+            }
+        );
+        assert_eq!(
+            s.download_proxy(&url("http://direct.example.test/f"), &none),
+            Proxy::None,
+            "the first match wins: straight to the server"
+        );
+        assert_eq!(
+            s.download_proxy(&url("https://agent.other.test/f"), &none),
+            options,
+            "a rule without a proxy: Options'"
+        );
+        assert_eq!(
+            s.download_proxy(&url("https://elsewhere.test/f"), &none),
+            options
+        );
+        // The browser's proxy (a VPN extension's) is Options' choice: a rule's comes first, and
+        // one that needs the extension's login isn't refused for a site the rule sends elsewhere.
+        let browser = mdm_ipc::Command {
+            proxy: Some("http://127.0.0.1:9999".into()),
+            proxy_login: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            s.download_proxy(&url("http://direct.example.test/f"), &browser),
+            Proxy::None
+        );
+        assert!(
+            s.browser_proxy_refused(&url("http://direct.example.test/f"), &browser)
+                .is_none()
+        );
+        assert!(
+            s.browser_proxy_refused(&url("https://elsewhere.test/f"), &browser)
+                .is_some()
+        );
+        assert_eq!(
+            s.download_proxy(&url("https://elsewhere.test/f"), &browser),
+            s.proxy_for(&browser)
+        );
     }
 
     #[test]
@@ -2445,6 +2862,39 @@ mod tests {
                 if url == "http://10.0.0.1:3128"
         ));
         assert!(!s.follows_system());
+    }
+}
+
+/// Site rules' proxy passwords on disk (#1960), as Sites Logins' are: in the system's keychain
+/// once it holds them (`Settings::for_disk`), else sealed as `sealed` seals them. A rule from
+/// before has none; a password that can't be opened reads as none.
+mod sealed_rules {
+    use mdm_ipc::siterules::SiteRule;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::sealed::{open, seal};
+
+    pub fn serialize<S: Serializer>(v: &[SiteRule], s: S) -> Result<S::Ok, S::Error> {
+        if crate::secrets::is_prepared() {
+            return v.serialize(s);
+        }
+        v.iter()
+            .map(|r| SiteRule {
+                proxy_pass: seal(&r.proxy_pass),
+                ..r.clone()
+            })
+            .collect::<Vec<_>>()
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<SiteRule>, D::Error> {
+        let v = Vec::<SiteRule>::deserialize(d)?;
+        Ok(v.into_iter()
+            .map(|r| SiteRule {
+                proxy_pass: open(&r.proxy_pass),
+                ..r
+            })
+            .collect())
     }
 }
 
@@ -2561,6 +3011,7 @@ pub(crate) mod sealed {
         fn the_proxy_password_and_debrid_secrets_are_sealed_on_disk() {
             let s = crate::settings::Settings {
                 proxy_pass: "proxy-s3cret".into(),
+                aria2_token: "aria2-token-s3cret-long".into(),
                 archive_passwords: "zip-s3cret\nother".into(),
                 debrid_accounts: vec![crate::settings::DebridAccount {
                     id: 1,
@@ -2576,10 +3027,12 @@ pub(crate) mod sealed {
                     !json.contains("proxy-s3cret")
                         && !json.contains("rd-s3cret")
                         && !json.contains("zip-s3cret")
+                        && !json.contains("aria2-token-s3cret")
                 );
             }
             let back: crate::settings::Settings = serde_json::from_str(&json).unwrap();
             assert_eq!(back.proxy_pass, "proxy-s3cret");
+            assert_eq!(back.aria2_token, "aria2-token-s3cret-long");
             assert_eq!(back.archive_password_list(), vec!["zip-s3cret", "other"]);
             assert!(back.debrid_accounts[0].account().is_some());
             // Never in a debug dump either.
@@ -2595,6 +3048,43 @@ pub(crate) mod sealed {
                 let s: crate::settings::Settings = serde_json::from_value(foreign).unwrap();
                 assert!(s.debrid_accounts[0].account().is_none());
             }
+        }
+
+        /// #1960: a site rule's proxy password is never in the file as it is (sealed on
+        /// Windows; in the owner-only data folder elsewhere, as the other secrets), and reads
+        /// back; a rule without one writes none.
+        #[test]
+        fn a_site_rules_proxy_password_is_sealed_on_disk() {
+            use mdm_ipc::siterules::SiteRule;
+            let s = crate::settings::Settings {
+                site_rules: vec![
+                    SiteRule {
+                        site: "*.example.test".into(),
+                        proxy: Some("127.0.0.1:3128".into()),
+                        proxy_user: "ann".into(),
+                        proxy_pass: "rule-s3cret".into(),
+                        ..Default::default()
+                    },
+                    SiteRule {
+                        site: "direct.test".into(),
+                        proxy: Some(String::new()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&s).unwrap();
+            if cfg!(windows) {
+                assert!(!json.contains("rule-s3cret") && json.contains("dpapi:"));
+            }
+            let back: crate::settings::Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.site_rules, s.site_rules);
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert!(value["site_rules"][1].get("proxy_pass").is_none());
+            // A plain one (a hand-edited file) still reads.
+            let plain = serde_json::json!({ "site_rules": [{"site": "a.test", "proxy": "p.test:1", "proxy_user": "u", "proxy_pass": "pw"}] });
+            let old: crate::settings::Settings = serde_json::from_value(plain).unwrap();
+            assert_eq!(old.site_rules[0].proxy_pass, "pw");
         }
 
         #[test]
@@ -2627,5 +3117,110 @@ pub(crate) mod sealed {
                 serde_json::from_value(serde_json::json!({ "close_to_tray": false })).unwrap();
             assert!(!s.close_to_tray);
         }
+
+        #[test]
+        fn allowed_certs_are_saved_per_site_port_and_fingerprint() {
+            use mdm_engine::CertProblem;
+            let mut s = crate::settings::Settings::default();
+            s.allow_cert(
+                "NAS.Local".into(),
+                8443,
+                "AA".repeat(32),
+                CertProblem::Untrusted,
+            );
+            s.allow_cert(
+                "nas.local".into(),
+                8443,
+                "BB".repeat(32),
+                CertProblem::Untrusted,
+            );
+            s.allow_cert(
+                "nas.local".into(),
+                8443,
+                "BB".repeat(32),
+                CertProblem::Expired,
+            );
+            s.allow_cert(
+                "nas.local".into(),
+                443,
+                "CC".repeat(32),
+                CertProblem::WrongName,
+            );
+            // Revoked / NotForWebsites / Other are never allowed.
+            s.allow_cert(
+                "nas.local".into(),
+                443,
+                "DD".repeat(32),
+                CertProblem::Revoked,
+            );
+            assert_eq!(s.allowed_certs.len(), 3);
+            assert_eq!(s.allowed_certs[0].port, 8443);
+            assert_eq!(s.allowed_certs[0].sha256, "bb".repeat(32));
+            assert_eq!(s.allowed_certs[0].problem, CertProblem::Untrusted);
+            assert_eq!(s.allowed_certs[1].problem, CertProblem::Expired);
+            let json = serde_json::to_string(&s).unwrap();
+            let back: crate::settings::Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.allowed_certs, s.allowed_certs);
+        }
+
+        /// #1964: Options → Sites Logins → Certificates... removing the last allowed certificate
+        /// takes effect when OK merges the dialog's changes into the live settings.
+        #[test]
+        fn removing_the_last_allowed_cert_in_options_sticks() {
+            use crate::settings::Settings;
+            use mdm_engine::CertProblem;
+            let mut live = Settings::default();
+            live.allow_cert(
+                "nas.local".into(),
+                8443,
+                "ab".repeat(32),
+                CertProblem::Untrusted,
+            );
+            let from = live.clone();
+            let mut to = from.clone();
+            to.allowed_certs.clear();
+            let merged = Settings::merge_changes(&live, &from, &to);
+            assert!(merged.allowed_certs.is_empty());
+        }
+    }
+
+    /// #2577: sharing after a torrent finishes is on, with its guard rails, for a new list; a
+    /// list saved before keeps its own switches; and everyone is asked once, sharing nothing by
+    /// itself until then.
+    #[test]
+    fn sharing_defaults_and_everyone_asked_once() {
+        let new = crate::settings::Settings::default();
+        assert!(new.torrent_keep_sharing);
+        assert!(new.torrent_stop_ratio_on);
+        assert_eq!(new.torrent_stop_ratio, 100);
+        assert_eq!(new.sharing_limits().ratio, Some(1.0));
+        assert!(new.torrent_upload_auto && new.torrent_metered_pause);
+        assert!(!new.torrent_share_asked);
+        assert!(!new.shares_finished(), "not shared before the answer");
+
+        // A list from before #2577, sharing off (its default then): kept so, asked too.
+        let old: crate::settings::Settings = serde_json::from_str(
+            r#"{"torrent_keep_sharing": false, "torrent_stop_ratio_on": false, "torrent_stop_ratio": 200}"#,
+        )
+        .unwrap();
+        assert!(!old.torrent_keep_sharing && !old.torrent_stop_ratio_on);
+        assert_eq!(old.torrent_stop_ratio, 200);
+        assert!(!old.torrent_share_asked, "asked once too");
+        assert!(
+            old.torrent_upload_auto && old.torrent_metered_pause,
+            "the guard rails apply"
+        );
+        // One that had it on: kept on, but not shared until the answer.
+        let on: crate::settings::Settings =
+            serde_json::from_str(r#"{"torrent_keep_sharing": true}"#).unwrap();
+        assert!(on.torrent_keep_sharing && !on.shares_finished());
+
+        // Answered: saved and read back, never asked again.
+        let mut yes = old.clone();
+        yes.torrent_keep_sharing = true;
+        yes.torrent_share_asked = true;
+        let again: crate::settings::Settings =
+            serde_json::from_str(&serde_json::to_string(&yes).unwrap()).unwrap();
+        assert!(again.torrent_share_asked && again.shares_finished());
     }
 }
