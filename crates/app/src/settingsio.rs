@@ -63,13 +63,21 @@ pub const LEFT_OUT: &[(&str, Left)] = &[
     ("preview_width", Left::Machine),
     ("drop_target", Left::Machine),
     ("drop_target_pos", Left::Machine),
+    ("mini_mode", Left::Machine),
+    ("mini_mode_rect", Left::Machine),
+    ("mini_mode_on_top", Left::Machine),
     ("grabber_size", Left::Machine),
+    ("scheduler_size", Left::Machine),
+    ("column_widths", Left::Machine),
+    ("file_info_width", Left::Machine),
     // How this computer draws MDM (its graphics, its desktop session).
     ("renderer", Left::Machine),
     ("window_system", Left::Machine),
     // What this copy asked once, its snooze and its last update check.
     ("language_asked", Left::Machine),
     ("helpers_asked", Left::Machine),
+    // Folder preparation belongs to this installation; another copy must prepare its own.
+    ("category_folders_initialized", Left::Machine),
     ("extension_never_ask", Left::Machine),
     ("software_renderer_asked", Left::Machine),
     ("win7_switch_asked", Left::Machine),
@@ -109,6 +117,10 @@ pub const NOT_SECRET: &[(&str, &str)] = &[
     (
         "video_cookies_profile",
         "that browser's profile name or folder",
+    ),
+    (
+        "video_cookies_file",
+        "the place of a cookie file, never its cookies",
     ),
     ("proxy_user", "the proxy's user name, never its password"),
     ("ftp_passive", "FTP's passive mode, on or off"),
@@ -165,7 +177,7 @@ fn known_keys() -> std::collections::HashSet<String> {
 }
 
 /// What a site rule's request header named so may hold: a sign-in.
-fn secret_header(name: &str) -> bool {
+pub(crate) fn secret_header(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     n == "cookie" || n == "authorization" || n == "proxy-authorization" || secret_like(&n)
 }
@@ -208,7 +220,7 @@ fn without_userinfo(rest: &str, any: bool) -> Option<String> {
 }
 
 /// Every string in `v` with a sign-in in it, without it ([`without_login`]).
-fn scrub_logins(v: &mut Value, address: bool) {
+pub(crate) fn scrub_logins(v: &mut Value, address: bool) {
     match v {
         Value::String(s) => {
             if let Some(clean) = without_login(s, address) {
@@ -360,7 +372,7 @@ impl Incoming {
 }
 
 /// Whether version `a` (`0.6.1`, `0.7.0-beta.2`) is newer than `b`, by its numbers.
-fn newer_version(a: &str, b: &str) -> bool {
+pub(crate) fn newer_version(a: &str, b: &str) -> bool {
     let numbers = |v: &str| -> Vec<u64> {
         v.trim()
             .trim_start_matches('v')
@@ -809,6 +821,7 @@ const RISKY: &[(&str, Risk)] = &[
     ("torrent_public_trackers_url", Risk::Connections),
     ("video_cookies", Risk::Cookies),
     ("video_cookies_profile", Risk::Cookies),
+    ("video_cookies_file", Risk::Cookies),
     ("remote_on", Risk::Listens),
     ("remote_port", Risk::Listens),
     ("remote_listen", Risk::Listens),
@@ -1048,7 +1061,9 @@ fn missing(key: &str, v: &Value, here: &Here) -> (Vec<String>, Vec<String>) {
         }
     };
     match key {
-        "interface_font" | "seven_zip_path" => v.as_str().into_iter().for_each(&mut path),
+        "interface_font" | "seven_zip_path" | "video_cookies_file" => {
+            v.as_str().into_iter().for_each(&mut path)
+        }
         // Its profile may be a name rather than a folder: only a full path is looked for.
         "video_cookies_profile" => v
             .as_str()
@@ -1725,6 +1740,9 @@ mod tests {
             window: Some([1, 2, 3, 4]),
             drop_target_pos: Some((1, 2)),
             grabber_size: Some([1, 2]),
+            scheduler_size: Some([1, 2]),
+            column_widths: vec![("sched-files".into(), vec![300, 60, 80, 70])],
+            file_info_width: Some(1),
             torrent_associations: Some(true),
             language: Some("de".into()),
             browsers: vec![("Brave".into(), true)],

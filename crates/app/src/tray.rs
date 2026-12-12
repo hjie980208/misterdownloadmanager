@@ -47,6 +47,8 @@ pub enum TrayCmd {
     StopQueue,
     Options,
     Exit,
+    /// Mini mode (#2689): opened, or brought to the front when open.
+    MiniMode,
     /// "Downloads in progress" → a download: its progress window, shown again (#63).
     ShowDownload(u64),
 }
@@ -483,6 +485,8 @@ impl Native {
             crate::i18n::mark("Open Mister Download Manager"),
             TrayCmd::Show,
         );
+        // Mini mode (#2689): the small window of the running downloads (minimode.rs).
+        add(&menu, crate::i18n::mark("Mini mode"), TrayCmd::MiniMode);
         menu.append(&PredefinedMenuItem::separator()).ok();
         let mark = crate::i18n::mark;
         add(&menu, mark("Add new download"), TrayCmd::AddUrl);
@@ -619,7 +623,9 @@ impl Native {
         let (menu_tx, menu_ctx) = wake(&tx, ctx);
         let download_ids: Arc<Mutex<Vec<(MenuId, u64)>>> = Arc::default();
         let ids = download_ids.clone();
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        // muda 0.22 (tray-icon 0.27) takes the handler shared (an Arc) and gives the one it
+        // replaces back: none to chain to, this is the app's only menu handler.
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
             let cmd = items
                 .iter()
                 .find(|(id, _): &&(MenuId, TrayCmd)| *id == e.id)
@@ -636,7 +642,7 @@ impl Native {
                 let _ = menu_tx.send(cmd);
                 menu_ctx.request_repaint();
             }
-        }));
+        })));
         labels.push((Entry::Sub(limiter_menu), limiter_label));
         labels.push((Entry::Sub(downloads.clone()), downloads_label));
         labels.push((Entry::Check(limiter_on.clone()), on_label));

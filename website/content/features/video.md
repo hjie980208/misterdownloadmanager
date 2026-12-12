@@ -55,8 +55,12 @@ newest one.
 - **Playlists and channels**: paste a playlist's or a channel's address and the window lists its
   videos, all ticked. One quality applies to all of them, and they go into a folder named after
   the list. A channel is listed 50 videos at a time, with **Load more**.
+- **A playlist's file names**: name every video from a template, its number in the list (with
+  leading zeros, so the files sort in order), title, channel, upload date and id, such as
+  `01 - Title`. The window shows the first file's name as you type.
 - **Subtitles**: the uploader's languages first, then the site's automatic captions. They are
-  saved beside the video, or put inside an MP4 or MKV file with ffmpeg.
+  saved beside the video, or put inside an MP4 or MKV file with ffmpeg. **Subtitles only** saves
+  just the subtitle files, without the video.
 - **The sound alone**: **Audio only MP3** at its best variable bitrate or at 320, 256, 192 or
   128 kbps, **Audio only OPUS**, and **Audio only FLAC**, with an honest note that FLAC can't
   add quality the site's sound doesn't have.
@@ -64,7 +68,9 @@ newest one.
   cookies, so you're signed in as in the browser. For pasted links and playlists, **Options →
   Sites Logins → Cookies for video sites** lets yt-dlp read a browser's cookies, from the
   profile you choose: a separate one with a spare account works well. Chrome, Edge and Brave
-  lock theirs on Windows, and the window says so; Firefox works.
+  lock theirs on Windows, and the window says so; Firefox works. Or choose **From a file**: a
+  `cookies.txt` you exported, read only, each site given its own cookies alone, never sent
+  anywhere else.
   [The help](video.md#sites-that-want-you-signed-in) says more.
 - **Your own yt-dlp and ffmpeg**: **Helpers...** takes a copy you already have.
 
@@ -110,6 +116,16 @@ show. It is on by default.
 
 A video's picture and sound come down through MDM's own downloader: many connections at once,
 under your speed limit, and sites that send a video in small pieces too.
+
+<!--@coming 0.6.0-->
+
+## A video whose link expired
+
+A site's video link often works for a few hours only. Right-click the stopped video and choose
+**Refresh download address**: MDM reads the page you picked it on for the video's new link by
+itself, and the download goes on from what it has. When the page doesn't give one, pick the same
+video there again in the same quality, or paste its page's link, and the waiting download takes
+it instead of starting over.
 
 ## Tools that keep themselves current
 

@@ -11,7 +11,7 @@ use mdm_tools::declared::Declared;
 use mdm_tools::resolve::{Choice, Looked, SoundLanguage, SubChoice, Video};
 use mdm_tools::video::{ALL_UPLOADERS, InfoSlot, Preloaded, Subs};
 
-use crate::dialogs::{Outcome, window};
+use crate::dialogs::Outcome;
 use crate::model::Category;
 use crate::winui::{self, ButtonKind, r, text};
 
@@ -152,8 +152,14 @@ pub struct VideoDialog {
     install_progress: Arc<mdm_tools::update::Progress>,
     /// The helper whose install failed last: the phone's page offers Try again for it.
     install_failed: Option<Tool>,
-    /// The helpers found (read again when an install ends, not every frame: it reads files).
+    /// The helpers found, from the shared status read beside the window (helperstatus.rs);
+    /// None while it is first being read ("Checking helpers...").
     tools: Option<Tools>,
+    /// The status's ticket `tools` came from (None: set by a test, kept as set).
+    tools_seen: Option<u64>,
+    /// The ask a newer status must answer before it is taken (an install that ended, Helpers
+    /// closed): until then `tools` stays None.
+    tools_wanted: u64,
     /// The address the choices were looked up for (an edited one needs Look up again).
     looked_up: String,
     video: Option<(Video, Vec<Choice>)>,
@@ -189,6 +195,9 @@ pub struct VideoDialog {
     split_wraps: bool,
     /// The video's thumbnail as the cover of a sound alone (#1962; settings.video_cover).
     cover: bool,
+    /// The file name template a playlist's videos are named with (#2653;
+    /// settings.playlist_name_template): handed to the list when one is looked up.
+    playlist_template: String,
     /// The languages the looked-up video's sound comes in (#1961; none for one language) and
     /// the one its choices are in.
     sound_langs: Vec<SoundLanguage>,
@@ -223,6 +232,9 @@ pub struct VideoDialog {
     /// On a phone: the page built from phonekit's parts (videophone.rs), its dialogs and the
     /// site being signed in to.
     phone_ui: phonepage::PhoneUi,
+    /// How much taller than its least the user made the window (#2848), set each frame: the
+    /// list of choices (or of a playlist's videos) takes it, the rows under it go lower.
+    grown: f32,
 }
 
 // The phone's Download video page, built from phonekit's parts.
@@ -237,10 +249,33 @@ const PART_ROWS: f32 = 52.0;
 /// [`VideoDialog::split_row`]).
 const BUTTONS_Y: f32 = 389.0 + PART_ROWS;
 
-/// The window's width: the desktop's, or on a phone (phone.rs) the page's: the address, the
-/// list and the fields take what it leaves.
+/// The window's least width on the desktop (it opens at it).
+const LEAST_W: f32 = 500.0;
+
+/// The window's width: the desktop's, as wide as the user made it (#2848), or on a phone
+/// (phone.rs) the page's: the address, the list and the fields take what it leaves.
 fn width(ctx: &egui::Context) -> f32 {
-    crate::app::phone::layout_width(ctx, 500.0)
+    let now = ctx
+        .data(|d| d.get_temp::<f32>(width_key()))
+        .unwrap_or(LEAST_W)
+        .max(LEAST_W);
+    crate::app::phone::layout_width(ctx, now)
+}
+
+/// The box a long error scrolls in, inside the empty list `list` (#2848), its words from `x`
+/// (after the error's mark) to 8 px before the list's edge, the first line's baseline 18 px
+/// under its top: where they were when the list cut them off ([`winui::scroll_paragraph`] keeps
+/// 6 px before the words and puts the first baseline 16 px under the box's top).
+fn error_area(list: egui::Rect, x: f32) -> egui::Rect {
+    egui::Rect::from_min_max(
+        pos2(x - 6.0, list.top() + 2.0),
+        pos2(list.right() - 2.0, list.bottom() - 1.0),
+    )
+}
+
+/// Where the window's width now is kept, for [`width`]: set by each pass of the window.
+fn width_key() -> egui::Id {
+    egui::Id::unique("video-page-width")
 }
 
 /// On a phone (phone.rs), how much taller the window is for its big buttons: Download Now on
@@ -279,18 +314,26 @@ const COVER_ROW: f32 = 19.0;
 /// the rows under it go that much lower, and the window grows by it.
 const SOUND_ROW: f32 = 31.0;
 
-/// What is installed in the tools folder: (folder, yt-dlp, ffmpeg).
+/// The line under a playlist's file name template that shows the first file's name (#2653): the
+/// rows under it go that much lower, and the window grows by it.
+const PREVIEW_ROW: f32 = 20.0;
+
+/// What is installed in the tools folder: (folder, yt-dlp, ffmpeg, MDM's own Node.js).
 type Tools = (
     Option<PathBuf>,
     Option<mdm_tools::Installed>,
     Option<mdm_tools::Installed>,
+    Option<mdm_tools::Installed>,
 );
 
-fn tools() -> Tools {
-    let dir = mdm_tools::tools_dir();
-    let ytdlp = dir.as_deref().and_then(mdm_tools::installed);
-    let ffmpeg = dir.as_deref().and_then(mdm_tools::ffmpeg::installed);
-    (dir, ytdlp, ffmpeg)
+/// The helpers as the shared status found them (helperstatus.rs: read beside the window, #2728).
+fn tools_of(s: &crate::helperstatus::Status) -> Tools {
+    (
+        s.dir.clone(),
+        s.found.ytdlp.clone(),
+        s.found.ffmpeg.clone(),
+        s.found.node.clone(),
+    )
 }
 
 impl VideoDialog {
@@ -339,6 +382,8 @@ impl VideoDialog {
             install_progress: Default::default(),
             install_failed: None,
             tools: None,
+            tools_seen: None,
+            tools_wanted: 0,
             looked_up: String::new(),
             video: None,
             preloaded: None,
@@ -358,6 +403,7 @@ impl VideoDialog {
             split_chapters: false,
             split_wraps: false,
             cover: true,
+            playlist_template: mdm_tools::playlist::TEMPLATE.into(),
             sound_langs: Vec::new(),
             sound_pick: 0,
             pref: Subs::default(),
@@ -375,6 +421,7 @@ impl VideoDialog {
             thumb_for: String::new(),
             thumb_slot: None,
             phone_ui: Default::default(),
+            grown: 0.0,
         }
     }
 
@@ -394,6 +441,18 @@ impl VideoDialog {
     pub fn with_cover(mut self, on: bool) -> Self {
         self.cover = on;
         self
+    }
+
+    /// A playlist's videos named with `template` (settings.playlist_name_template, #2653).
+    pub fn with_playlist_template(mut self, template: &str) -> Self {
+        self.playlist_template = template.to_owned();
+        self
+    }
+
+    /// The playlist's file name template as the window has it, for the settings (none: no
+    /// playlist).
+    pub fn playlist_template(&self) -> Option<&str> {
+        self.list.as_ref().map(|l| l.template())
     }
 
     /// Offer `pref` (the last video's subtitles, settings.video_subs) for the videos looked up.
@@ -455,9 +514,9 @@ impl VideoDialog {
             match &*found {
                 crate::videolookup::Found::Looking => State::Looking,
                 crate::videolookup::Found::Video(video, _) => State::Video(video.clone()),
-                crate::videolookup::Found::List | crate::videolookup::Found::Failed(_) => {
-                    State::Retry
-                }
+                crate::videolookup::Found::List
+                | crate::videolookup::Found::Failed(_)
+                | crate::videolookup::Found::NotLooked(..) => State::Retry,
             }
         };
         match state {
@@ -502,7 +561,9 @@ impl VideoDialog {
 
     /// The choices for a looked-up video: merged qualities when ffmpeg is there.
     fn set_video(&mut self, v: Video) {
-        let merge = self.tools.get_or_insert_with(tools).2.is_some();
+        // While the helpers are still being looked for: none merged yet, the choices made again
+        // when they come (`follow_tools`).
+        let merge = self.tools.as_ref().is_some_and(|t| t.2.is_some());
         self.set_video_with_merge(v, merge);
     }
 
@@ -608,7 +669,11 @@ impl VideoDialog {
             .and_then(|l| langs.iter().position(|n| n.code == l.code));
         self.sound_pick = kept.or(preferred).unwrap_or(0);
         self.sound_langs = langs;
-        let choices = mdm_tools::resolve::choices_in(&v, merge, self.sound_code());
+        // With Subtitles only last when the page has subtitles (#2542).
+        let choices = mdm_tools::resolve::with_subtitles_only(
+            mdm_tools::resolve::choices_in(&v, merge, self.sound_code()),
+            &v,
+        );
         // The best, as `video-get` takes it by default (#1240); on a phone, 1080p or less in
         // H.264 when there is one ([`phone_default`]).
         self.chosen = if self.phone {
@@ -682,7 +747,10 @@ impl VideoDialog {
             return;
         };
         let was = choices.get(self.chosen).map(|c| c.label.clone());
-        let again = mdm_tools::resolve::choices_in(&v, merge, self.sound_code());
+        let again = mdm_tools::resolve::with_subtitles_only(
+            mdm_tools::resolve::choices_in(&v, merge, self.sound_code()),
+            &v,
+        );
         self.chosen = was
             .and_then(|l| again.iter().position(|c| c.label == l))
             .or_else(|| mdm_tools::resolve::pick(&again, None).map(|p| p.index))
@@ -702,9 +770,38 @@ impl VideoDialog {
         }
     }
 
+    /// How much lower the rows under Subtitles (a playlist's File names) are, and how much
+    /// taller the window: the Sound row's, or the line under a playlist's template (#2653).
+    fn lower_rows(&self) -> f32 {
+        let preview = if self.list.is_some() {
+            PREVIEW_ROW
+        } else {
+            0.0
+        };
+        self.sound_row() + preview
+    }
+
+    /// Subtitles only is chosen (#2542): the subtitles saved as files, no video.
+    fn subtitles_only(&self) -> bool {
+        self.list.is_none()
+            && self
+                .video
+                .as_ref()
+                .and_then(|(_, c)| c.get(self.chosen))
+                .is_some_and(|c| mdm_tools::resolve::subtitles_only(&c.selector))
+    }
+
+    /// Why Download Now is greyed while Subtitles only is chosen without subtitles (#2542), in
+    /// English (`why_disabled` translates it).
+    fn subtitles_problem(&self) -> Option<&'static str> {
+        (self.subtitles_only() && self.chosen_subs().langs.is_empty())
+            // i18n: why Download Now is greyed in Download video: "Subtitles only" is chosen, and no subtitles are chosen in the Subtitles list
+            .then_some(crate::i18n::mark("Choose the subtitles to save"))
+    }
+
     /// The part as typed (#1662): none while Part isn't ticked; why it can't be, else.
     pub fn part(&self) -> Result<Option<mdm_tools::part::Part>, mdm_tools::part::Problem> {
-        if !self.part_on || self.list.is_some() {
+        if !self.part_on || self.list.is_some() || self.subtitles_only() {
             return Ok(None);
         }
         let duration = self.video.as_ref().and_then(|(v, _)| v.duration);
@@ -828,7 +925,9 @@ impl VideoDialog {
         self.page = "https://video.example/playlist".into();
         self.looked_up = self.page.clone();
         self.auto_look = false;
-        self.list = Some(crate::playlistdlg::PlaylistView::sample(pick));
+        self.list = Some(
+            crate::playlistdlg::PlaylistView::sample(pick).with_template(&self.playlist_template),
+        );
     }
 
     /// The sample's choice whose label starts with `prefix` (any case), chosen and scrolled into
@@ -854,6 +953,33 @@ impl VideoDialog {
         }
     }
 
+    /// Each frame: the helpers as the shared status has them now (helperstatus.rs), taken when a
+    /// newer copy is in; the window's first frame asks for one when the latest is old. The
+    /// choices are made again when ffmpeg came or went (the merged qualities). No file call.
+    fn follow_tools(&mut self) {
+        // A test's own helpers stay as it set them.
+        if self.tools.is_some() && self.tools_seen.is_none() {
+            return;
+        }
+        if self.tools_seen.is_none() && self.tools_wanted == 0 {
+            crate::helperstatus::opened();
+        }
+        let Some(status) = crate::helperstatus::latest_after(self.tools_wanted) else {
+            return;
+        };
+        if self.tools.is_some() && self.tools_seen == Some(status.ticket) {
+            return;
+        }
+        // Read again after an install or Helpers: the choices are made again, as they were then.
+        let again = self.tools.is_none() && self.tools_seen.is_some();
+        let merged = self.tools.as_ref().is_some_and(|t| t.2.is_some());
+        self.tools = Some(tools_of(&status));
+        self.tools_seen = Some(status.ticket);
+        if again || self.tools.as_ref().is_some_and(|t| t.2.is_some()) != merged {
+            self.refresh_video();
+        }
+    }
+
     /// Helpers..., as its button does (`/show video-helpers`).
     pub fn open_helpers(&mut self) {
         if self.helpers.is_none() {
@@ -863,6 +989,7 @@ impl VideoDialog {
 
     pub fn show(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle) -> Outcome<VideoOut> {
         self.phone = crate::app::phone::active(ctx);
+        self.follow_tools();
         if let Some(clip) = self.clip.take() {
             self.fill_from_clipboard(&clip);
         }
@@ -875,9 +1002,9 @@ impl VideoDialog {
             let action = match &*shared.lock().unwrap_or_else(|e| e.into_inner()) {
                 crate::videolookup::Found::Looking => Action::Wait,
                 crate::videolookup::Found::Video(video, _) => Action::Video(video.clone()),
-                crate::videolookup::Found::List | crate::videolookup::Found::Failed(_) => {
-                    Action::Retry
-                }
+                crate::videolookup::Found::List
+                | crate::videolookup::Found::Failed(_)
+                | crate::videolookup::Found::NotLooked(..) => Action::Retry,
             };
             match action {
                 Action::Wait => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
@@ -904,12 +1031,15 @@ impl VideoDialog {
                 }
                 Ok((Looked::List(l), _)) => {
                     if let Some((exe, browser)) = self.looking.take() {
-                        self.list = Some(crate::playlistdlg::PlaylistView::start(
-                            &exe,
-                            &self.looked_up,
-                            browser,
-                            l,
-                        ));
+                        self.list = Some(
+                            crate::playlistdlg::PlaylistView::start(
+                                &exe,
+                                &self.looked_up,
+                                browser,
+                                l,
+                            )
+                            .with_template(&self.playlist_template),
+                        );
                     }
                 }
                 Err(e) => {
@@ -931,7 +1061,9 @@ impl VideoDialog {
             .and_then(|(t, s)| s.lock().unwrap().take().map(|r| (*t, r)));
         if let Some((tool, res)) = installed {
             self.install = None;
+            // What is there now, read beside the window: "Checking helpers..." until it comes.
             self.tools = None;
+            self.tools_wanted = crate::helperstatus::refresh();
             match res {
                 Err(e) => {
                     tracing::info!("{} install failed: {e}", tool.name());
@@ -945,10 +1077,8 @@ impl VideoDialog {
                 // With a JavaScript runtime YouTube lists its qualities: the page is looked up
                 // again (#1448).
                 Ok(_) if tool == Tool::JsRuntime => self.auto_look = true,
-                // With ffmpeg the qualities that need merging appear.
-                Ok(_) if tool == Tool::Ffmpeg => {
-                    self.refresh_video();
-                }
+                // With ffmpeg the qualities that need merging appear (`follow_tools`, once the
+                // helpers are read again).
                 Ok(_) => {}
             }
         }
@@ -963,21 +1093,28 @@ impl VideoDialog {
         let height = 422.0
             + PART_ROWS
             + self.split_row()
-            + self.sound_row()
+            + self.lower_rows()
             + COVER_ROW
             + phone_buttons_extra(ctx);
         let out = if self.phone {
             // A phone: a page of its own, built from phonekit's parts (videophone.rs).
             self.phone_page(ctx, rt)
         } else {
-            window(
+            // The user resizes it (#2848): a long list, or an error too long for the list's box,
+            // gets the room it needs; the width goes to the address, the list and the fields.
+            crate::dialogs::sizable_window(
                 ctx,
                 "video-page",
                 "Download video from a page",
-                [width(ctx), height],
+                [LEAST_W, height],
+                [LEAST_W, height],
                 false,
                 winui::BG(),
-                |ui, o| self.body(ui, o, rt),
+                |ui, o, size| {
+                    ui.ctx().data_mut(|d| d.insert_temp(width_key(), size[0]));
+                    self.grown = (size[1] - height).max(0.0);
+                    self.body(ui, o, rt)
+                },
             )
         };
         // A playlist's quality chosen, a list or a video looked up: Save to follows (#611).
@@ -988,7 +1125,7 @@ impl VideoDialog {
         {
             self.helpers = None;
             self.tools = None;
-            self.refresh_video();
+            self.tools_wanted = crate::helperstatus::refresh();
         }
         let folder = crate::dialogs::resolve_path(&self.folder);
         let out = crate::dialogs::ensure_folder(ctx, &mut self.asking, out, &folder);
@@ -1266,7 +1403,7 @@ impl VideoDialog {
 
     fn body(&mut self, ui: &mut Ui, o: Pos2, rt: &tokio::runtime::Handle) -> Outcome<()> {
         let p = ui.painter().clone();
-        let (dir, ytdlp, ffmpeg) = self.tools.get_or_insert_with(tools).clone();
+        let (dir, ytdlp, ffmpeg, _) = self.tools.clone().unwrap_or_default();
         text(
             &p,
             o.x + 11.0,
@@ -1465,6 +1602,20 @@ impl VideoDialog {
             if cut {
                 winui::full_on_hover(ui, rect, "video-title", &v.title);
             }
+        } else if self.tools.is_none() {
+            // The helpers are being looked for, beside the window (helperstatus.rs): none is
+            // said to be missing until they are known.
+            winui::fit(
+                ui,
+                &p,
+                o.x + 11.0,
+                line_y,
+                // i18n: Download video: MDM is still looking for its helper programs (yt-dlp, ffmpeg) on this computer; shown for a moment where a missing helper would be offered
+                crate::i18n::t("Checking helpers..."),
+                winui::MUTED(),
+                o.x + status_right,
+                "video-offer",
+            );
         } else if let Some((tool, _, msg)) = offer {
             // Windows 7's update: why, or how it stands (its failure in the error colour).
             let (msg, color) = if tool == Tool::WindowsUpdate {
@@ -1563,13 +1714,20 @@ impl VideoDialog {
         // A playlist's or a channel's videos (#69), or the video's choices.
         if let Some(list) = &mut self.list {
             // The status line stops short of an Install button beside it.
-            list.middle(ui, o, installing.is_none().then_some(status_right));
+            list.middle(
+                ui,
+                o,
+                installing.is_none().then_some(status_right),
+                width(ui.ctx()),
+                self.grown,
+            );
         } else if self.phone {
             // A phone: the qualities are a sheet over this page; here, the one chosen.
             self.phone_quality_button(ui, o, busy, error_in_list);
         } else {
             // The choices: the shared row list.
-            let list = r(o, 11.0, 94.0, width(ui.ctx()) - 22.0, 150.0);
+            // Taller by what the user gave the window (#2848).
+            let list = r(o, 11.0, 94.0, width(ui.ctx()) - 22.0, 150.0 + self.grown);
             let mut picked = None;
             let choices = self.video.as_ref().map_or(&[][..], |(_, c)| c.as_slice());
             self.rows.selected = Some(self.chosen).filter(|c| *c < choices.len());
@@ -1621,7 +1779,8 @@ impl VideoDialog {
                 self.quality_explicit = true;
                 self.name_from_choice();
             }
-            // Wrapped in the empty list (#317).
+            // Wrapped in the empty list (#317), whole (#2848): a longer one scrolls there, with
+            // the wheel or its scroll bar, and its right-click menu copies it.
             if let Some(e) = self.error.as_ref().filter(|_| error_in_list) {
                 let clipped = p.with_clip_rect(list);
                 let x = winui::note_mark(
@@ -1631,17 +1790,18 @@ impl VideoDialog {
                     list.top() + 18.0,
                     Some(crate::icons::Mark::Fail),
                 );
-                winui::paragraph(
-                    &clipped,
-                    x,
-                    list.top() + 18.0,
+                winui::scroll_paragraph(
+                    ui,
+                    egui::Id::unique("video-error-scroll"),
+                    error_area(list, x),
                     e,
                     winui::ERROR(),
-                    list.right() - 8.0,
                     16.0,
                 );
             }
         }
+        // The rows under the list, lower by what it grew (#2848).
+        let o = pos2(o.x, o.y + self.grown);
 
         // The labels before the boxes: a column as wide as the longest of them in this
         // language (German's "Speichern unter" is past the English 59 px), up to 150 px, the
@@ -1654,8 +1814,13 @@ impl VideoDialog {
             } else {
                 crate::i18n::t("File name")
             },
-            // i18n: label before the list of a video's subtitle languages
-            crate::i18n::t("Subtitles"),
+            if self.list.is_some() {
+                // i18n: label in Download video before the template a playlist's files are named with ({number} - {title}...)
+                crate::i18n::t("File names")
+            } else {
+                // i18n: label before the list of a video's subtitle languages
+                crate::i18n::t("Subtitles")
+            },
             // i18n: label in Download video before the choice to download only a part of the video or sound (from one time to another)
             crate::i18n::t("Part"),
             // i18n: label in Download video before the list of the languages a video's sound comes in (its original and the dubbed ones)
@@ -1708,12 +1873,20 @@ impl VideoDialog {
         }
         label(ui, 297.0, labels[1], winui::TEXT());
         if let Some(list) = &mut self.list {
-            // One quality for every video; their names are their titles (no subtitles).
+            // One quality for every video (no subtitles); their names from a template (#2653),
+            // the first one's under it.
             list.quality_row(
                 ui,
                 r(o, bx, 284.0, (width(ui.ctx()) - 11.0) - bx, 21.0),
                 ffmpeg.is_some(),
             );
+            list.names_row(
+                ui,
+                pos2(o.x + bx, o.y + 315.0),
+                o.x + (width(ui.ctx()) - 11.0),
+                o.y + 349.0,
+            );
+            label(ui, 328.0, labels[2], winui::TEXT());
         } else {
             let name_rc = r(o, bx, 284.0, (width(ui.ctx()) - 11.0) - bx, 21.0);
             let name_resp = winui::edit(ui, name_rc, &mut self.name, true, false);
@@ -1737,7 +1910,7 @@ impl VideoDialog {
             };
             label(ui, 328.0 + self.sound_row(), labels[2], shade);
         }
-        let dy = self.sound_row();
+        let dy = self.lower_rows();
         let low = pos2(o.x, o.y + dy);
         let part_shade = if self.part_row(ui, low, bx, ffmpeg.is_some()) {
             winui::TEXT()
@@ -1766,7 +1939,13 @@ impl VideoDialog {
         // A part whose times can't be (#1662): said on Download Now.
         let part_problem = self.part().err();
         let name_problem = self.name_problem();
-        let ready = chosen && !busy && !stale && part_problem.is_none() && name_problem.is_none();
+        let subs_problem = self.subtitles_problem();
+        let ready = chosen
+            && !busy
+            && !stale
+            && part_problem.is_none()
+            && name_problem.is_none()
+            && subs_problem.is_none();
         let kind = |default: bool| match (ready, default) {
             (false, _) => ButtonKind::Disabled,
             (true, true) => ButtonKind::Default,
@@ -1857,6 +2036,10 @@ impl VideoDialog {
         };
         let now = match &name_problem {
             Some(problem) if chosen && !busy && !stale => now.on_hover_text(problem),
+            _ => now,
+        };
+        let now = match subs_problem {
+            Some(problem) if chosen && !busy && !stale => winui::why_disabled(now, true, problem),
             _ => now,
         };
         let now = now.clicked() || (ready && winui::enter_pressed(ui));
@@ -2168,6 +2351,8 @@ impl VideoDialog {
         ytdlp: &Option<mdm_tools::Installed>,
         ffmpeg: &Option<mdm_tools::Installed>,
     ) -> Option<(Tool, &'static str, &'static str)> {
+        // Still looking for the helpers: none is said to be missing.
+        self.tools.as_ref()?;
         let runtime_note = self.runtime_note();
         // Windows 7 without the update its yt-dlp needs: that first, while MDM's own yt-dlp (or
         // none yet) is the one to run.
@@ -2203,10 +2388,7 @@ impl VideoDialog {
             (Some(_), _)
                 if runtime_note
                     && mdm_tools::jsruntime::available()
-                    && dir
-                        .as_deref()
-                        .and_then(mdm_tools::node::installed)
-                        .is_none() =>
+                    && self.tools.as_ref().is_some_and(|t| t.3.is_none()) =>
             {
                 Some((
                     Tool::JsRuntime,
@@ -2261,6 +2443,7 @@ impl VideoDialog {
             && !stale
             && self.part().is_ok()
             && self.name_problem().is_none()
+            && self.subtitles_problem().is_none()
     }
 
     /// On a phone, the qualities as a bottom sheet over the page (its options stay under it,
@@ -2567,7 +2750,9 @@ impl VideoDialog {
                 .is_some_and(|c| mdm_tools::resolve::audio_conversion(&c.selector).is_some()),
         };
         let part = self.part_on && self.list.is_none();
-        let can = ffmpeg && !converts && !part;
+        // Subtitles only (#2542) has no video to put chapters in.
+        let alone = self.subtitles_only();
+        let can = ffmpeg && !converts && !part && !alone;
         let mut on = self.chapters && can;
         let resp = winui::checkbox_until(
             ui,
@@ -2603,7 +2788,7 @@ impl VideoDialog {
         // Split into chapters: after Embed chapters on its row, or on a row of its own under it
         // when the two don't fit side by side in this language (the window grows by that row).
         // Greyed without ffmpeg and for a part, which has no chapters.
-        let can_split = ffmpeg && !part;
+        let can_split = ffmpeg && !part && !alone;
         let mut split_on = self.split_chapters && can_split;
         // i18n: checkbox in Download video: split the video into one file per chapter (the whole video is kept too)
         const SPLIT: &str = crate::i18n::mark("Split into chapters");
@@ -2651,7 +2836,7 @@ impl VideoDialog {
     /// The top of the bottom row of buttons as drawn: under Embed chapters and the cover's row,
     /// lower by Split into chapters' row and the Sound row when they are shown.
     fn buttons_y(&self) -> f32 {
-        BUTTONS_Y + self.split_row() + self.sound_row() + COVER_ROW
+        BUTTONS_Y + self.split_row() + self.lower_rows() + COVER_ROW
     }
 
     /// Part (#1662), under Subtitles: only from one time to another of the video or the sound.
@@ -2667,7 +2852,8 @@ impl VideoDialog {
         let length = mdm_tools::part::length(duration);
         let hours = length.is_some_and(|l| l >= 3600);
         let looked = self.video.as_ref().is_some_and(|(_, c)| !c.is_empty());
-        let can = ffmpeg && self.list.is_none() && looked && length.is_some();
+        let alone = self.subtitles_only();
+        let can = ffmpeg && self.list.is_none() && looked && length.is_some() && !alone;
         // i18n: checkbox in Download video: download only a part of the video or sound; the From and To boxes follow it
         const ONLY: &str = crate::i18n::mark("Only a part");
         let mut on = self.part_on && can;
@@ -2691,9 +2877,15 @@ impl VideoDialog {
             // i18n: why Part is greyed in Download video: the page is a playlist, whose videos are downloaded whole
             "A playlist's videos are downloaded whole",
         );
+        let tick = winui::why_disabled(
+            tick,
+            ffmpeg && alone,
+            // i18n: why Part (and the chapters) are greyed in Download video: "Subtitles only" is chosen, which downloads no video
+            "Subtitles only downloads no video",
+        );
         winui::why_disabled(
             tick,
-            ffmpeg && self.list.is_none() && looked && length.is_none(),
+            ffmpeg && self.list.is_none() && looked && length.is_none() && !alone,
             // i18n: why Part is greyed in Download video: the site doesn't say how long the video is (a live stream, for one)
             "The site doesn't say how long this video is",
         );
@@ -2938,7 +3130,9 @@ impl VideoDialog {
             .cloned();
         let audio = choice.as_ref().is_some_and(mdm_tools::resolve::is_audio);
         // A part's would be the whole video's, out of step with it (#1662).
-        let on = !self.subs.is_empty() && !audio && !self.part_on;
+        // Subtitles only (#2542) takes them whatever Part says (it has no part).
+        let alone = self.subtitles_only();
+        let on = !self.subs.is_empty() && !audio && (!self.part_on || alone);
         let items = sub_items(&self.subs, self.video.is_some());
         let shown: Vec<&str> = items.iter().map(String::as_str).collect();
         let pick = if on { self.sub_pick } else { 0 };
@@ -2972,9 +3166,15 @@ impl VideoDialog {
             // i18n: why "Put them into the video" is greyed: ffmpeg (a helper program) is not installed
             "This needs ffmpeg",
         );
+        let resp = winui::why_disabled(
+            resp,
+            chosen && ffmpeg && alone,
+            // i18n: why "Put them into the video" is greyed in Download video: "Subtitles only" is chosen, which saves them as files without the video
+            "Subtitles only saves them as files, without the video",
+        );
         winui::why_disabled(
             resp,
-            chosen && ffmpeg && !holds,
+            chosen && ffmpeg && !holds && !alone,
             // i18n: why "Put them into the video" is greyed: the chosen file type can't hold subtitles
             "Only MP4 and MKV videos can hold subtitles",
         );
@@ -3546,6 +3746,9 @@ pub(crate) fn lookup_error(
         if sent {
             // i18n: the Download video window: the site asked for a sign-in although the browser's extension passed the page's cookies
             "The site wants you signed in, even with your browser's cookies for this page. Sign in to it in your browser, then try again."
+        } else if mdm_tools::cookiefile::chosen().is_some() {
+            // i18n: the Download video window: the site asked for a sign-in; Options → Sites Logins → Cookies for video sites is From a file, and that file gave no working sign-in for the site
+            "The site wants you signed in, and your cookie file has no working sign-in for it. Sign in to the site in your browser, export its cookies to that file again, then try again."
         } else if cfg!(target_os = "android") {
             // i18n: the Download video window on a phone: the site lets only signed-in viewers have this video; the button under it opens the site in MDM's browser to sign in
             "This site lets only signed-in viewers have this video. Sign in to it with MDM's browser, then try again."
@@ -3712,6 +3915,10 @@ pub(crate) fn choice_label(label: &str) -> String {
             crate::i18n::t("Most compatible (H.264 + AAC) · {height}"),
             &[("height", &crate::i18n::ltr(height))],
         );
+    }
+    if label == mdm_tools::resolve::SUBS_ONLY_LABEL {
+        // i18n: a choice in the Download video window, after the "Audio only" ones: only the subtitles chosen in the Subtitles list, saved as files (.srt), without the video
+        return crate::i18n::t("Subtitles only").to_owned();
     }
     if let Some(kind) = label.strip_prefix(mdm_tools::resolve::AUDIO_ORIGINAL) {
         return crate::i18n::fmt(
@@ -4290,7 +4497,7 @@ mod tests {
                 .join("edited-folder")
                 .display()
                 .to_string();
-            d.tools = Some((None, None, None));
+            d.tools = Some((None, None, None, None));
             d.refresh_video();
             assert_eq!(
                 d.video.as_ref().unwrap().1[d.chosen].selector,
@@ -4354,7 +4561,7 @@ mod tests {
         let video = mdm_tools::resolve::parse(WITH_720.as_bytes()).unwrap();
         let refreshed = mdm_tools::resolve::parse(WITHOUT_720.as_bytes()).unwrap();
         let mut d = VideoDialog::blank(PathBuf::from("."));
-        d.tools = Some((None, None, None));
+        d.tools = Some((None, None, None, None));
         d.set_video_with_merge(video, false);
         let selected = d
             .video
@@ -4394,7 +4601,7 @@ mod tests {
             {"format_id":"a","ext":"m4a","vcodec":"none","acodec":"mp4a"}]}"#;
         let video = mdm_tools::resolve::parse(SPLIT.as_bytes()).unwrap();
         let mut d = VideoDialog::blank(PathBuf::from("."));
-        d.tools = Some((None, None, None));
+        d.tools = Some((None, None, None, None));
         d.set_video_with_merge(video, false);
         let old = d.video.as_ref().unwrap().1[d.chosen].selector.clone();
         assert!(!d.quality_explicit);
@@ -4405,6 +4612,7 @@ mod tests {
                 version: "test".into(),
                 exe: PathBuf::from("ffmpeg"),
             }),
+            None,
         ));
         d.refresh_video();
         let (video, choices) = d.video.as_ref().unwrap();
@@ -4421,7 +4629,7 @@ mod tests {
             {"format_id":"a","ext":"m4a","vcodec":"none","acodec":"mp4a"}]}"#;
         let video = mdm_tools::resolve::parse(SPLIT.as_bytes()).unwrap();
         let mut d = VideoDialog::blank(PathBuf::from("."));
-        d.tools = Some((None, None, None));
+        d.tools = Some((None, None, None, None));
         d.set_video_with_merge(video, false);
         let selected = d
             .video
@@ -4445,6 +4653,7 @@ mod tests {
                 version: "test".into(),
                 exe: PathBuf::from("ffmpeg"),
             }),
+            None,
         ));
         d.refresh_video();
         let choices = &d.video.as_ref().unwrap().1;
@@ -4479,7 +4688,7 @@ mod tests {
             {"format_id":"a","ext":"m4a","vcodec":"none","acodec":"mp4a"}]}"#;
         let video = mdm_tools::resolve::parse(SPLIT.as_bytes()).unwrap();
         let mut d = VideoDialog::blank(PathBuf::from("."));
-        d.tools = Some((None, None, None));
+        d.tools = Some((None, None, None, None));
         d.set_video_with_merge(video, false);
         let audio = d
             .video
@@ -4500,6 +4709,7 @@ mod tests {
                 version: "test".into(),
                 exe: PathBuf::from("ffmpeg"),
             }),
+            None,
         ));
         d.refresh_video();
         let (video, choices) = d.video.as_ref().unwrap();
@@ -4521,7 +4731,7 @@ mod tests {
             {"format_id":"a","ext":"m4a","vcodec":"none","acodec":"mp4a"}]}"#;
         let video = mdm_tools::resolve::parse(SPLIT.as_bytes()).unwrap();
         let mut d = VideoDialog::blank(PathBuf::from("."));
-        d.tools = Some((None, None, None));
+        d.tools = Some((None, None, None, None));
         d.set_video_with_merge(video, false);
         d.quality_explicit = true;
         d.part_on = true;
@@ -4536,6 +4746,7 @@ mod tests {
                 version: "test".into(),
                 exe: PathBuf::from("ffmpeg"),
             }),
+            None,
         ));
         d.refresh_video();
         let (video, choices) = d.video.as_ref().unwrap();
@@ -4680,7 +4891,7 @@ mod tests {
         let mut d = VideoDialog::for_page(video, "https://video.example/talk", Default::default())
             .with_music_folder(music.then_some(music_dir));
         // No helpers looked for on this computer: no merged qualities.
-        d.tools = Some((None, None, None));
+        d.tools = Some((None, None, None, None));
         d.looked_up = d.page.clone();
         d.set_video(mdm_tools::resolve::parse(SAMPLE.as_bytes()).unwrap());
         d
@@ -4745,6 +4956,98 @@ mod tests {
             Outcome::Open
         ));
         body_frame(ctx, d, rt, frame_input(vec![button(false)]))
+    }
+
+    /// #2848: the window made wider and taller, its rows follow: Cancel is at the new right
+    /// edge, lower by what the list grew, and closes the window there.
+    #[test]
+    fn a_resized_window_moves_its_rows_with_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut d = looked_up(false);
+        let ctx = first_frame(&mut d, rt.handle());
+        let (x_least, _) = bottom_buttons(&ctx.layer_painter(egui::LayerId::background()), &ctx)[2];
+        ctx.data_mut(|data| data.insert_temp(width_key(), 760.0_f32));
+        d.grown = 200.0;
+        let (x, w) = bottom_buttons(&ctx.layer_painter(egui::LayerId::background()), &ctx)[2];
+        assert_eq!(x, x_least + 260.0, "Cancel follows the right edge");
+        let at = pos2(x + w / 2.0, d.buttons_y() + d.grown + 10.5);
+        let input = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                egui::vec2(800.0, BUTTONS_Y + 340.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        body_frame(&ctx, &mut d, rt.handle(), input(Vec::new()));
+        let press = vec![egui::Event::PointerMoved(at), button(true)];
+        assert!(matches!(
+            body_frame(&ctx, &mut d, rt.handle(), input(press)),
+            Outcome::Open
+        ));
+        assert!(matches!(
+            body_frame(&ctx, &mut d, rt.handle(), input(vec![button(false)])),
+            Outcome::Closed
+        ));
+    }
+
+    /// #2848: an error longer than the empty list's box is read whole: the wheel over it scrolls
+    /// it, which a box that only cut it off could not.
+    #[test]
+    fn a_long_error_scrolls_in_the_list() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (video, _) = dirs();
+        let mut d = VideoDialog::blank(video);
+        d.tools = Some((None, None, None, None));
+        let detail = "no such page on the server ".repeat(40);
+        d.error = Some(format!("The page could not be looked up: {detail}"));
+        let ctx = first_frame(&mut d, rt.handle());
+        let scroll = egui::Id::unique("video-error-scroll");
+        let top = |ctx: &egui::Context| ctx.data(|data| data.get_temp::<f32>(scroll));
+        assert_eq!(top(&ctx), Some(0.0), "the error is in its scrolling box");
+        let list = r(Pos2::ZERO, 11.0, 94.0, LEAST_W - 22.0, 150.0);
+        let over = winui::rect(list).center();
+        body_frame(
+            &ctx,
+            &mut d,
+            rt.handle(),
+            frame_input(vec![egui::Event::PointerMoved(over)]),
+        );
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -20.0),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        };
+        body_frame(&ctx, &mut d, rt.handle(), frame_input(vec![wheel]));
+        assert!(
+            top(&ctx).is_some_and(|t| t > 0.0),
+            "the wheel scrolled it: {:?}",
+            top(&ctx)
+        );
+    }
+
+    /// The scrolling error's words start where the list drew them before (#317): after the
+    /// mark, the first baseline 18 px under the list's top, and stay inside the list.
+    #[test]
+    fn the_error_box_lies_inside_the_list() {
+        let list = egui::Rect::from_min_size(pos2(11.0, 94.0), egui::vec2(478.0, 150.0));
+        let area = error_area(list, 40.0);
+        assert!(list.contains_rect(area));
+        assert_eq!(area.left() + 6.0, 40.0);
+        assert_eq!(area.top() + 16.0, list.top() + 18.0);
+        assert_eq!(area.right() - 6.0, list.right() - 8.0);
     }
 
     /// Cancel and Escape close a real looked-up dialog through its body action path.
@@ -4925,7 +5228,7 @@ mod tests {
         };
         let (video, _) = dirs();
         let mut d = VideoDialog::for_page(video, "https://video.example/talk", cmd);
-        d.tools = Some((None, None, None));
+        d.tools = Some((None, None, None, None));
         d.looked_up = d.page.clone();
         d.set_video(
             mdm_tools::resolve::parse(
@@ -5051,6 +5354,56 @@ mod tests {
         }
     }
 
+    /// #2542: Subtitles only is the last choice of a video with subtitles (none without); chosen,
+    /// it waits for subtitles to be chosen, has no part, chapters or subtitles in a video, and
+    /// adds a download of the chosen subtitles alone, named as the video would be.
+    #[test]
+    fn subtitles_only_saves_the_chosen_subtitles_alone() {
+        let d = looked_up(false);
+        let (_, choices) = d.video.as_ref().unwrap();
+        assert!(
+            !choices
+                .iter()
+                .any(|c| mdm_tools::resolve::subtitles_only(&c.selector)),
+            "a video without subtitles has none"
+        );
+        let mut d = looked_up(false);
+        d.tools = Some((
+            None,
+            None,
+            Some(mdm_tools::Installed {
+                version: "test".into(),
+                exe: PathBuf::from("ffmpeg"),
+            }),
+            None,
+        ));
+        d.show_sample();
+        d.pick("subtitles only");
+        let (_, choices) = d.video.as_ref().unwrap();
+        assert_eq!(d.chosen, choices.len() - 1, "the last line");
+        assert_eq!(choice_label(&choices[d.chosen].label), "Subtitles only");
+        assert!(d.subtitles_only());
+        d.part_on = true;
+        d.embed = true;
+        d.sub_pick = 0;
+        assert!(!d.ready(), "no subtitles chosen yet");
+        assert_eq!(d.subtitles_problem(), Some("Choose the subtitles to save"));
+        // The first of the uploader's (after None and All the uploader's).
+        d.sub_pick = 2;
+        assert!(d.ready());
+        assert!(matches!(d.part(), Ok(None)), "no part");
+        let Some(VideoOut::One(add)) = d.added() else {
+            panic!("one download")
+        };
+        assert_eq!(add.selector, mdm_tools::resolve::SUBS_ONLY);
+        assert_eq!(add.subs.langs.len(), 1);
+        assert!(!add.subs.embed, "no video to put them in");
+        assert_eq!(
+            add.dest.file_name().unwrap().to_string_lossy(),
+            "A conference talk about download managers, recorded in Lisbon.srt"
+        );
+    }
+
     /// #1439: the most compatible choice is said in the user's language, its height as data.
     #[test]
     fn the_most_compatible_choice_is_labelled() {
@@ -5064,7 +5417,7 @@ mod tests {
             version: "test".into(),
             exe: PathBuf::from("ffmpeg"),
         };
-        d.tools = Some((None, None, Some(ffmpeg)));
+        d.tools = Some((None, None, Some(ffmpeg), None));
         d.show_sample();
         d.pick("most");
         let (_, choices) = d.video.as_ref().unwrap();
@@ -5117,7 +5470,7 @@ mod tests {
             exe: PathBuf::from("ffmpeg"),
         };
         let mut dialog = VideoDialog::blank(folder.clone());
-        dialog.tools = Some((None, None, Some(ffmpeg)));
+        dialog.tools = Some((None, None, Some(ffmpeg), None));
         let mut dialog = dialog.with_lookup(add, video).unwrap();
 
         let selected = &dialog.video.as_ref().unwrap().1[dialog.chosen];
@@ -5194,7 +5547,7 @@ mod tests {
             version: "test".into(),
             exe: PathBuf::from("ffmpeg"),
         };
-        d.tools = Some((None, None, Some(ffmpeg)));
+        d.tools = Some((None, None, Some(ffmpeg), None));
         d.show_sample_dubbed();
         let codes: Vec<&str> = d.sound_langs.iter().map(|l| l.code.as_str()).collect();
         assert_eq!(codes, ["en", "ar", "de", "es"]);
@@ -5313,7 +5666,7 @@ mod tests {
             version: "test".into(),
             exe: PathBuf::from("ffmpeg"),
         };
-        d.tools = Some((None, None, Some(ffmpeg)));
+        d.tools = Some((None, None, Some(ffmpeg), None));
         d.show_qualities(true, false);
         assert!(d.qualities);
         let (_, choices) = d.video.as_ref().unwrap();

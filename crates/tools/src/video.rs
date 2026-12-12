@@ -895,6 +895,24 @@ fn split_chapter_args(split: bool, ffmpeg: bool, folder: &Path, stem: &str) -> V
     ]
 }
 
+/// A run that saves only the subtitles (#2542, [`crate::resolve::SUBS_ONLY`]): yt-dlp skips
+/// the download. (A second run for refused subtitles has its own arguments.)
+fn saves_subtitles_only(ours: &[String]) -> bool {
+    ours.iter().any(|a| a == "--skip-download")
+}
+
+/// Subtitles saved alone (#2542), for `video` (where the video would be, `<stem>.srt`): the
+/// first of them, as the download's file, the others beside it. None: none was saved.
+fn saved_subtitles(video: &Path) -> Option<PathBuf> {
+    side_files(video).into_iter().next()
+}
+
+/// A subtitle file (`.srt`, `.vtt`, `.ass`, `.ttml`).
+fn is_subtitle(f: &Path) -> bool {
+    f.extension()
+        .is_some_and(|e| SUB_EXTS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+}
+
 /// The subtitle files saved beside `video` (`<stem>.<lang>.<srt|vtt…>`, as yt-dlp names them).
 fn side_files(video: &Path) -> Vec<PathBuf> {
     let (Some(dir), Some(stem)) = (video.parent(), video.file_stem()) else {
@@ -2671,6 +2689,25 @@ fn supervise(
                 } else {
                     f
                 };
+                // Subtitles only (#2542): the first saved is the download's file.
+                let f = if saves_subtitles_only(&ours) {
+                    match saved_subtitles(&f) {
+                        Some(sub) => sub,
+                        None => {
+                            let mut p = progress.lock().unwrap();
+                            if p.state != State::Stopped {
+                                p.speed = 0.0;
+                                p.state = State::Failed(
+                                    "No subtitles were saved: the site gave none of those chosen"
+                                        .into(),
+                                );
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    f
+                };
                 done(progress, saved, f, problems, chapter_files);
                 return;
             }
@@ -2802,7 +2839,16 @@ fn done(
     // The saved file's own size: a merged video or a converted MP3 isn't the size of what came
     // down.
     let size = std::fs::metadata(&f).ok().map(|m| m.len());
-    let side = side_files(&f);
+    // Subtitles saved alone (#2542), `Talk.en.srt`: the others are those of the same name
+    // (`Talk.de.srt`), not of `Talk.en`.
+    let side = if is_subtitle(&f) {
+        side_files(&f.with_extension(""))
+            .into_iter()
+            .filter(|p| *p != f)
+            .collect()
+    } else {
+        side_files(&f)
+    };
     // Before Done, with the progress unlocked: a disk slow to take the mark keeps this thread
     // waiting, never a window reading the progress (#1103).
     if let Some(hook) = saved {
@@ -3600,7 +3646,9 @@ fn attempt(
     // A live stream, as this run finds it (the page says so, or the engine), never as an
     // earlier run did: this run's yt-dlp records it.
     let mut live = crate::streams::is_live(&info);
-    if let Some(e) = engine.filter(|_| part.is_none()) {
+    // Subtitles only (#2542): no stream is asked for, by the engine or by yt-dlp.
+    let subs_only = saves_subtitles_only(ours);
+    if let Some(e) = engine.filter(|_| part.is_none() && !subs_only) {
         // With the run's selector: the nearest quality once the chosen one wasn't offered
         // (#94), or the engine would ask for that one again (#1240).
         let selector = selector_of(ours);
@@ -3689,6 +3737,17 @@ fn attempt(
     let quality = ran.quality.clone();
     let chapter_files = ran.chapters;
     let video = match (&ran.status, ran.saved) {
+        // Subtitles only (#2542): where the video would be, the subtitles beside it
+        // (`supervise` finds them; none there fails it).
+        (Ok(s), _) if s.success() && subs_only => match template_of(ours) {
+            Some((dir, stem)) => dir.join(format!("{stem}.srt")),
+            None => {
+                return failed(
+                    "yt-dlp didn't say where it saved the subtitles".into(),
+                    rerouted,
+                );
+            }
+        },
         // A live stream's recording yt-dlp said it finished (a Stop after that ended it, or it
         // failed after the move): the file is there, whole, for MDM to make the MP4 of.
         (_, Some(f)) if live.is_some() && f.is_file() => f,
@@ -4403,6 +4462,25 @@ const QUALITY: &str = "video:MDMQ %(format_id)s %(resolution)s";
 /// The longest line of yt-dlp's read as one ([`proc::Output`]); its lines are a path at most.
 const MAX_LINE: usize = 1024 * 1024;
 
+/// MDM's own helpers among `helpers` (yt-dlp's program, ffmpeg's) and its own JavaScript
+/// runtime, held for a whole video download (#1544): none is switched to a new version (nor its
+/// old Deno removed, #1570) between its runs. File calls (the runtime's `current.json`, each
+/// helper's lock file opened and locked, waiting while a switch writes `current.json`): made on
+/// the job's own thread, before its first run, never where the job is started (the window's
+/// thread, where a slow disk or an antivirus that checks each file held the window).
+fn hold_helpers(helpers: &[PathBuf]) -> crate::autoupdate::Hold {
+    let runtime = crate::tools_dir()
+        .as_deref()
+        .and_then(crate::jsruntime::own)
+        .map(|r| r.exe);
+    crate::autoupdate::Hold::of(
+        helpers
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(runtime.as_deref()),
+    )
+}
+
 impl VideoJob {
     /// Download `url` in format `selector` to `dir/<stem>.<ext>`; when yt-dlp downloads it by
     /// itself, at most `rate` bytes/s ([`limit_args`]). `ffmpeg` (its exe) merges separate video and audio into an MP4. `expected`: the size the
@@ -4450,7 +4528,8 @@ impl VideoJob {
     /// mark that they came from the internet, written before the file is announced, opened or
     /// renamed (a rename keeps the mark), and never on the window's thread. `part`: only that
     /// part of it (#1662, [`crate::part`]), without subtitles or chapters (they'd be the whole
-    /// video's, out of step with the part); it needs `ffmpeg`.
+    /// video's, out of step with the part); it needs `ffmpeg`. The helpers are held on the job's
+    /// own thread ([`hold_helpers`]): the start never waits for their lock files.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with(
         exe: &Path,
@@ -4479,6 +4558,9 @@ impl VideoJob {
             return Err(ProcError::PathTooLong(folder.join(stem)));
         }
         let output = folder.join(format!("{}.%(ext)s", template_text(stem)));
+        // Subtitles only (#2542): the page looked up and its subtitles saved, as beside a video
+        // (yt-dlp fetches them, as it does for a video); no video or sound asked for.
+        let subs_only = crate::resolve::subtitles_only(selector);
         // An MP3, Opus or FLAC choice (#32, #70): the best sound (in its language, #1961),
         // converted by ffmpeg.
         let convert = crate::resolve::audio_conversion(selector);
@@ -4508,9 +4590,12 @@ impl VideoJob {
             output.to_string_lossy().into_owned(),
             "--no-playlist".into(),
         ];
-        let mut ours: Vec<String> = vec![
-            "-f".into(),
-            format,
+        let mut ours: Vec<String> = if subs_only {
+            vec!["--skip-download".into(), "--ignore-no-formats-error".into()]
+        } else {
+            vec!["-f".into(), format]
+        };
+        ours.extend([
             "-o".into(),
             output.to_string_lossy().into_owned(),
             "--no-playlist".into(),
@@ -4529,7 +4614,7 @@ impl VideoJob {
             QUALITY.into(),
             "--print".into(),
             MERGE.into(),
-        ];
+        ]);
         ours.extend(limit_args(rate));
         // A subtitles-only second run, for the ones a site refuses (#68): the same output name.
         let mut retry_base: Vec<String> = vec![
@@ -4551,13 +4636,21 @@ impl VideoJob {
                     ours.extend(["--audio-quality".into(), q]);
                 }
             }
+            // Saved alone, they can't go into a video: beside where it would be.
+            None if subs_only => ours.extend(subtitle_args(
+                &Subs {
+                    embed: false,
+                    ..subs.clone()
+                },
+                ffmpeg.is_some(),
+            )),
             None if part.is_none() => ours.extend(subtitle_args(subs, ffmpeg.is_some())),
             None => {}
         }
         // A part's chapters would be the whole video's, at the whole's times (yt-dlp doesn't
         // move them): none.
         ours.extend(chapter_args(
-            CHAPTERS.load(std::sync::atomic::Ordering::Relaxed) && part.is_none(),
+            CHAPTERS.load(std::sync::atomic::Ordering::Relaxed) && part.is_none() && !subs_only,
             ffmpeg.is_some(),
             converted,
         ));
@@ -4572,7 +4665,9 @@ impl VideoJob {
         }
         // Split into chapters: not for a part, which has none.
         ours.extend(split_chapter_args(
-            SPLIT_CHAPTERS.load(std::sync::atomic::Ordering::Relaxed) && part.is_none(),
+            SPLIT_CHAPTERS.load(std::sync::atomic::Ordering::Relaxed)
+                && part.is_none()
+                && !subs_only,
             ffmpeg.is_some(),
             &folder,
             stem,
@@ -4669,17 +4764,13 @@ impl VideoJob {
             choose,
             current: current.clone(),
         });
-        // MDM's own yt-dlp, ffmpeg and JavaScript runtime, held for the whole download (#1544): none
-        // is switched to a new version (nor its old Deno removed, #1570) between its runs.
-        let runtime = crate::tools_dir()
-            .as_deref()
-            .and_then(crate::jsruntime::own)
-            .map(|r| r.exe);
-        let hold = crate::autoupdate::Hold::of(
-            [Some(exe), ffmpeg, runtime.as_deref()]
-                .into_iter()
-                .flatten(),
-        );
+        // MDM's own yt-dlp and ffmpeg (and its JavaScript runtime), held by the job's own thread
+        // before its first run ([`hold_helpers`]).
+        let helpers: Vec<PathBuf> = [Some(exe), ffmpeg]
+            .into_iter()
+            .flatten()
+            .map(Path::to_owned)
+            .collect();
         let ext_subs = ExternalSubsRun {
             page: browser.referer.clone().unwrap_or_else(|| url.to_owned()),
             browser: browser.clone(),
@@ -4691,9 +4782,10 @@ impl VideoJob {
             let (progress, child, recorder) = (progress.clone(), child.clone(), recorder.clone());
             let (exe, url) = (exe.to_owned(), url.to_owned());
             std::thread::spawn(move || {
-                // The cookie file lives as long as the run, and so do the helpers held.
+                // The cookie file lives as long as the run, and so do the helpers held: taken
+                // here, before anything runs.
                 let _cookies = cookies;
-                let _hold = hold;
+                let _hold = hold_helpers(&helpers);
                 // A panic in here must not leave the download "running" forever.
                 let run = std::panic::AssertUnwindSafe(|| {
                     supervise(
@@ -6160,6 +6252,82 @@ mod tests {
             }
             other => panic!("{:?}", other.map(|_| ())),
         }
+    }
+
+    /// MDM's own yt-dlp at `version`, current in the tools folder `d`: its program.
+    fn own_ytdlp(d: &Path, version: &str) -> PathBuf {
+        let root = crate::autoupdate::Tool::YtDlp.root(d);
+        let folder = root.join(version);
+        std::fs::create_dir_all(&folder).unwrap();
+        // Not a program: its run fails at once, after the hold.
+        let exe = folder.join("yt-dlp.exe");
+        std::fs::write(&exe, b"not a program").unwrap();
+        crate::make_current(
+            &root,
+            crate::Installed {
+                version: version.into(),
+                exe: exe.clone(),
+            },
+        )
+        .unwrap();
+        exe
+    }
+
+    /// The start of a video (on the app's window thread) never opens or locks its helpers' lock
+    /// files: the job's own thread holds them, before its first run. Opening one waits on the
+    /// disk (a slow drive, an antivirus that checks each file), and locking it waits while a
+    /// switch to a new version holds it alone; the window waited with it. Here a switch holds
+    /// yt-dlp alone: the start returns all the same, and the job runs nothing until the switch is
+    /// done, then goes on.
+    #[test]
+    fn a_start_leaves_the_helpers_locks_to_its_own_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = own_ytdlp(&dir.path().join("tools"), "2026.01.01");
+        let root = crate::autoupdate::Tool::YtDlp.root(&dir.path().join("tools"));
+        let switch = crate::autoupdate::alone(&root).expect("nothing holds it yet");
+        let out = dir.path().join("videos");
+        std::fs::create_dir_all(&out).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let job = VideoJob::start(
+                &exe,
+                "https://video.example/talk",
+                "b",
+                &out,
+                "talk",
+                None,
+                None,
+                None,
+                &Default::default(),
+                &Subs::default(),
+                None,
+            );
+            let _ = tx.send(job);
+        });
+        // A deadline for a failure only: the start returns at once. Before, it waited on the
+        // switch's lock for as long as the switch held it (here, for ever).
+        let job = match rx.recv_timeout(Duration::from_secs(120)) {
+            Ok(Ok(job)) => job,
+            Ok(Err(e)) => panic!("refused: {e}"),
+            Err(_) => {
+                drop(switch);
+                panic!("the start waited for the helper's lock");
+            }
+        };
+        // Its thread waits for the switch: nothing ran.
+        assert_eq!(job.progress().state, State::Running);
+        drop(switch);
+        // Then it goes on (yt-dlp here isn't a program: its run fails).
+        let until = Instant::now() + Duration::from_secs(120);
+        while job.progress().state == State::Running {
+            assert!(Instant::now() < until, "the job never went on");
+            std::thread::sleep(Duration::from_millis(10)); // sleep-ok: polls the job's thread, with a deadline
+        }
+        assert!(
+            matches!(job.progress().state, State::Failed(_)),
+            "{:?}",
+            job.progress().state
+        );
     }
 
     /// A live stream's download as yt-dlp's output name says it: `<dir>/Talk.%(ext)s`.
