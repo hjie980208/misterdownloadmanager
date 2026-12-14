@@ -101,6 +101,43 @@ impl Progress {
     }
 }
 
+/// Why Preview has nothing to play of a running video now (#2541, [`VideoJob::preview`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoPreview {
+    /// Nothing of it is on the disk yet (yt-dlp reads the page, the first piece is coming).
+    NotYet,
+    /// yt-dlp downloads it itself (a live stream, a protected one...): its file isn't MDM's to
+    /// open before the end.
+    Helper(crate::streams::Helper),
+    /// Its stream comes as one file, not in pieces: only a stream in pieces (HLS, DASH) is
+    /// joined from its start as it comes.
+    OneFile,
+    /// Its pieces are of a kind no player is known to open before they are made a file.
+    Unknown,
+    /// Every byte is in: its file is being made (joined, remade); it opens once it is done.
+    Finishing,
+}
+
+/// [`VideoJob::preview`] from a run's progress: the stream under way in pieces as far as it is
+/// joined (once a first piece is, and its kind is told), else why not.
+pub fn preview_of(p: &Progress) -> Result<crate::pieces::Growing, NoPreview> {
+    if let Some(h) = &p.helper {
+        return Err(NoPreview::Helper(h.clone()));
+    }
+    if let Some(g) = p.engine.as_ref().and_then(|v| v.growing.as_ref()) {
+        return match g {
+            g if g.bytes == 0 => Err(NoPreview::NotYet),
+            g if g.container.is_none() => Err(NoPreview::Unknown),
+            g => Ok(g.clone()),
+        };
+    }
+    match p.stage() {
+        Stage::Merging | Stage::Finishing => Err(NoPreview::Finishing),
+        Stage::Downloading if p.engine.is_some() && p.downloaded > 0 => Err(NoPreview::OneFile),
+        _ => Err(NoPreview::NotYet),
+    }
+}
+
 /// What a live stream's download does now ([`VideoJob::live_state`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveState {
@@ -222,6 +259,59 @@ pub struct Subs {
     pub automatic: bool,
     /// Put into the video file instead of beside it (needs ffmpeg; otherwise beside it).
     pub embed: bool,
+}
+
+/// The file a video is saved in (#2667): an MP4 (as before: the streams joined into one, a
+/// single file kept as the site has it), or an MKV, which takes every stream as it comes (any
+/// picture or sound codec, the subtitles as text tracks), copied, never encoded again. Only with
+/// ffmpeg, which joins and moves the streams; a sound alone and the subtitles alone keep their
+/// own files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Container {
+    #[default]
+    Mp4,
+    Mkv,
+}
+
+impl Container {
+    /// Its file's extension.
+    pub fn ext(self) -> &'static str {
+        match self {
+            Container::Mp4 => "mp4",
+            Container::Mkv => "mkv",
+        }
+    }
+
+    /// As people write it on the command line (`mp4`, `MKV`); none for anything else.
+    pub fn parse(s: &str) -> Option<Container> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mp4" => Some(Container::Mp4),
+            "mkv" => Some(Container::Mkv),
+            _ => None,
+        }
+    }
+
+    /// Whether it is the MP4, as before containers could be chosen (left out of a saved list).
+    pub fn is_default(&self) -> bool {
+        *self == Container::Mp4
+    }
+}
+
+/// yt-dlp's arguments for a video saved in `container` with ffmpeg: the streams merged into it
+/// (`--merge-output-format`), and, for an MKV, a choice of a single file moved into one too
+/// (`--remux-video`: the streams copied as they are, a WebM's or an HLS stream's alike). An MP4
+/// for a sound alone or the subtitles alone (`video`: false), which keep their own files.
+fn container_args(container: Container, video: bool) -> Vec<String> {
+    let container = if video { container } else { Container::Mp4 };
+    let mut out = vec![
+        "--merge-output-format".to_owned(),
+        container.ext().to_owned(),
+    ];
+    if container == Container::Mkv {
+        out.extend(["--remux-video".to_owned(), "mkv".to_owned()]);
+    }
+    out
 }
 
 /// `Subs::langs` for all of the uploader's subtitles.
@@ -4519,6 +4609,7 @@ impl VideoJob {
             engine,
             None,
             None,
+            Container::Mp4,
         )
     }
 
@@ -4547,6 +4638,7 @@ impl VideoJob {
         engine: Option<crate::streams::Engine>,
         saved: Option<mdm_engine::FileHook>,
         part: Option<crate::part::Part>,
+        container: Container,
     ) -> Result<VideoJob, ProcError> {
         proc::safe(url)?;
         let preloaded = preloaded.filter(|p| p.selector == selector);
@@ -4677,12 +4769,14 @@ impl VideoJob {
         ours.extend(theirs.iter().cloned());
         choose.extend(theirs.iter().cloned());
         if let Some(dir) = ffmpeg.and_then(Path::parent) {
-            let merge = [
-                "--ffmpeg-location".into(),
+            // The file the video goes into (#2667): an MP4, or an MKV that copies every stream
+            // as it is; a sound alone and the subtitles alone keep their own.
+            let mut merge = vec![
+                "--ffmpeg-location".to_owned(),
                 dir.to_string_lossy().into_owned(),
-                "--merge-output-format".into(),
-                "mp4".into(),
             ];
+            let video = !converted && !subs_only && !crate::resolve::sound_only(selector, "");
+            merge.extend(container_args(container, video));
             ours.extend(merge.clone());
             choose.extend(merge);
             retry_base.extend([
@@ -4876,6 +4970,18 @@ impl VideoJob {
         self.progress.lock().unwrap().helper.clone()
     }
 
+    /// What Preview plays of it now (#2541): the stream under way in pieces, joined so far
+    /// from its start, or why there is nothing to play ([`preview_of`]).
+    pub fn preview(&self) -> Result<crate::pieces::Growing, NoPreview> {
+        preview_of(&self.progress.lock().unwrap())
+    }
+
+    /// The part files a player held as their stream's pieces were all in (copied to the stream's
+    /// file instead): Preview's leftovers, to remove once it lets go.
+    pub fn preview_kept(&self) -> Vec<PathBuf> {
+        self.current.kept()
+    }
+
     /// Stop and save: a live stream yt-dlp records (its recorder has opened its file) is stopped
     /// and its recording kept as a video, the download then done ([`finish_recording`]); yt-dlp
     /// never starts again for it. Before the recorder's first block is written there is nothing
@@ -4930,6 +5036,94 @@ impl VideoJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2667: an MKV video is merged into one and a single file moved into one; a sound alone
+    /// or the subtitles alone keep their files (an MP4 merge, as before); a saved list without
+    /// the field reads as MP4.
+    #[test]
+    fn a_container_is_asked_of_yt_dlp_for_a_video_only() {
+        let s = |v: Vec<String>| v.join(" ");
+        assert_eq!(
+            s(container_args(Container::Mkv, true)),
+            "--merge-output-format mkv --remux-video mkv"
+        );
+        assert_eq!(
+            s(container_args(Container::Mp4, true)),
+            "--merge-output-format mp4"
+        );
+        assert_eq!(
+            s(container_args(Container::Mkv, false)),
+            "--merge-output-format mp4"
+        );
+        assert_eq!(Container::parse(" MKV "), Some(Container::Mkv));
+        assert_eq!(Container::parse("mp4"), Some(Container::Mp4));
+        assert_eq!(Container::parse("webm"), None);
+        assert_eq!(serde_json::to_string(&Container::Mkv).unwrap(), "\"mkv\"");
+        assert_eq!(
+            serde_json::from_str::<Container>("\"mp4\"").unwrap(),
+            Container::Mp4
+        );
+        assert!(Container::default().is_default());
+    }
+
+    /// #2541: what Preview plays of a running video, or why nothing: the stream under way in
+    /// pieces once a first piece is joined and its kind told; else yt-dlp's own download, a
+    /// stream that comes as one file, its file being finished, or nothing here yet.
+    #[test]
+    fn preview_plays_the_stream_in_pieces_or_says_why_not() {
+        use crate::pieces::{Container as Kind, Growing};
+        use crate::streams::{Helper, View};
+        let mut p = Progress {
+            state: State::Running,
+            downloaded: 0,
+            total: Some(1000),
+            speed: 0.0,
+            events: Vec::new(),
+            side_files: Vec::new(),
+            sub_problems: Vec::new(),
+            engine: None,
+            helper: None,
+            merging: None,
+            merge_failed: None,
+            chapter_files: Vec::new(),
+            recorded: 0,
+            recording: false,
+        };
+        assert_eq!(preview_of(&p), Err(NoPreview::NotYet), "the page is read");
+        let growing = |bytes, container| View {
+            growing: Some(Growing {
+                part: PathBuf::from("Clip.fhls-720.mp4.mdm.part"),
+                bytes,
+                container,
+            }),
+            ..Default::default()
+        };
+        p.engine = Some(growing(0, None));
+        assert_eq!(
+            preview_of(&p),
+            Err(NoPreview::NotYet),
+            "no piece joined yet"
+        );
+        p.downloaded = 300;
+        p.engine = Some(growing(250, None));
+        assert_eq!(preview_of(&p), Err(NoPreview::Unknown));
+        p.engine = Some(growing(250, Some(Kind::Ts)));
+        let g = preview_of(&p).unwrap();
+        assert_eq!((g.bytes, g.container), (250, Some(Kind::Ts)));
+        // The pieces all in: the stream's file is made.
+        p.engine = Some(View::default());
+        p.downloaded = 1000;
+        assert_eq!(preview_of(&p), Err(NoPreview::Finishing));
+        p.merging = Some(None);
+        assert_eq!(preview_of(&p), Err(NoPreview::Finishing));
+        // A stream that comes as one file.
+        p.merging = None;
+        p.downloaded = 300;
+        assert_eq!(preview_of(&p), Err(NoPreview::OneFile));
+        p.helper = Some(Helper::Live);
+        p.engine = Some(growing(250, Some(Kind::Ts)));
+        assert_eq!(preview_of(&p), Err(NoPreview::Helper(Helper::Live)));
+    }
 
     /// #2201: the stages a status line names, from what a run said.
     #[test]
